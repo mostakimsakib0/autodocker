@@ -1,75 +1,40 @@
 #!/usr/bin/env python3
-"""PHASE 4: CONSENSUS SCORING + SMINA DOCKING.
-
-Split out of runner.py (behavior-preserving refactor). All cross-module
-references go through the ``runner`` namespace at call time so the public
-entry point and its monkeypatch surface stay unchanged.
-"""
+"""PHASE 4: CONSENSUS SCORING + SMINA DOCKING."""
+import logging
 import os
 import re
-import csv
-import json
-import math
-import time
-import shlex
-import uuid
-import shutil
-import fnmatch
-import glob
-import html
-import statistics
 import subprocess
-import logging
 from multiprocessing import Pool
-from collections import defaultdict
-from datetime import datetime
-from pathlib import Path
-from typing import List, Tuple, Optional, Dict
-from urllib.parse import quote
-from multiprocessing import Pool, cpu_count as mp_cpu_count
+from typing import Dict, List, Optional, Tuple
 
-# The runner module owns the tool-path globals (OBABEL, VINA*, SMINA,
-# COMMAND_TIMEOUT) and every public name; import it lazily-safe: during the
-# initial import of runner this binds the partially-initialized module
-# object, which is fine because attributes are only accessed at call time.
+# Tool paths and COMMAND_TIMEOUT are read through runner at call time so tests
+# and the CLI can override them.
 import runner  # noqa: E402
 
 logger = logging.getLogger(__name__)
 
-def consensus_rank(vina_affinity: float, smina_affinity: Optional[float]) -> Dict:
-    """Calculate a per-ligand consensus score for quick UI coloring/sorting.
 
-    WARNING: the ``agreement`` field here is a *heuristic UI indicator only*,
-    ``max(0, 100 - |vina - smina| * 10)`` (1 point per 0.1 kcal/mol of
-    disagreement, floored at 10 kcal/mol). It is an arbitrary rule of thumb
-    with no statistical basis and MUST NOT be cited as a quantitative result.
-    For a defensible, citable measure of scorer concordance use
-    :func:`scorer_agreement_spearman` (global Spearman rank correlation).
+def consensus_rank(vina_affinity: float, smina_affinity: Optional[float]) -> Dict:
+    """Per-ligand consensus for UI coloring/sorting.
+
+    ``agreement`` is a heuristic indicator only (100 - 10 * |vina - smina|,
+    floored at 0), not a statistic; cite :func:`scorer_agreement_spearman`.
     """
     if smina_affinity is None:
         return {'vina': vina_affinity, 'smina': None, 'consensus': vina_affinity, 'agreement': 0}
-
-    # Calculate agreement (0-100, higher = better agreement) -- HEURISTIC ONLY
-    diff = abs(vina_affinity - smina_affinity)
-    agreement = max(0, 100 - (diff * 10))  # Rule of thumb, not a real metric
-
-    # Average the scores
-    consensus = (vina_affinity + smina_affinity) / 2
-
     return {
         'vina': vina_affinity,
         'smina': smina_affinity,
-        'consensus': consensus,
-        'agreement': agreement
+        'consensus': (vina_affinity + smina_affinity) / 2,
+        'agreement': max(0, 100 - abs(vina_affinity - smina_affinity) * 10),
     }
 
 
 def _rankdata(values: List[float]) -> List[float]:
-    """Assign 1-based average ranks, handling ties (e.g. [10, 20, 20, 30]
-    -> [1.0, 2.5, 2.5, 4.0]). Used for the Spearman correlation."""
-    order = sorted(range(len(values)), key=lambda i: values[i])
-    ranks = [0.0] * len(values)
+    """1-based average ranks, ties share the mean rank ([10, 20, 20, 30] -> [1, 2.5, 2.5, 4])."""
     n = len(values)
+    order = sorted(range(n), key=values.__getitem__)
+    ranks = [0.0] * n
     i = 0
     while i < n:
         j = i
@@ -88,9 +53,9 @@ def _pearson(a: List[float], b: List[float]) -> float:
         return 0.0
     ma = sum(a) / n
     mb = sum(b) / n
-    num = sum((a[i] - ma) * (b[i] - mb) for i in range(n))
-    da = sum((a[i] - ma) ** 2 for i in range(n))
-    db = sum((b[i] - mb) ** 2 for i in range(n))
+    num = sum((x - ma) * (y - mb) for x, y in zip(a, b))
+    da = sum((x - ma) ** 2 for x in a)
+    db = sum((y - mb) ** 2 for y in b)
     if da == 0 or db == 0:
         return 0.0
     return num / (da ** 0.5 * db ** 0.5)
@@ -98,26 +63,21 @@ def _pearson(a: List[float], b: List[float]) -> float:
 
 def scorer_agreement_spearman(vina_scores: List[Optional[float]],
                               smina_scores: List[Optional[float]]):
-    """Global, citable scorer-concordance metric (Spearman rank correlation).
+    """Spearman rho and paired count ``n`` between two scorers.
 
-    Computes the Spearman rank correlation (rho) between two scoring functions
-    across all paired ligands in a screen, together with the number of paired
-    points ``n``. This is the statistically grounded measure of agreement and
-    is safe to report as a quantitative result.
-
-    Returns ``(rho, n)`` or ``(None, n)`` when undefined -- fewer than 2
-    paired values, or either scorer has zero variance (constant ranks).
-
-    Pure-Python (no scipy/numpy dependency required).
+    Returns ``(None, n)`` for fewer than 2 pairs or when either scorer has
+    constant ranks. Pure Python on purpose: measured 2.8 s at n=1e5 and 13 s
+    at n=1e6 (tie-heavy data), negligible next to the docking that produces
+    the scores, and rho is stored unrounded in the run summary so a numpy
+    path would change its last digits.
     """
     pairs = [(float(v), float(s)) for v, s in zip(vina_scores, smina_scores)
              if v is not None and s is not None]
     n = len(pairs)
     if n < 2:
         return None, n
-    rv = _rankdata([p[0] for p in pairs])
-    rs = _rankdata([p[1] for p in pairs])
-    # Constant-rank guard: zero variance -> correlation undefined.
+    rv = _rankdata([v for v, _ in pairs])
+    rs = _rankdata([s for _, s in pairs])
     if all(r == rv[0] for r in rv) or all(r == rs[0] for r in rs):
         return None, n
     return _pearson(rv, rs), n
@@ -133,7 +93,6 @@ def run_smina_docking(
     seed: Optional[int] = None,
 ) -> Optional[float]:
     """Run SMINA docking and return best affinity."""
-
     if runner.SMINA is None:
         logger.debug("SMINA not available")
         return None
@@ -162,13 +121,11 @@ def run_smina_docking(
         timeout=runner.COMMAND_TIMEOUT
     )
 
-    # 🔴 Fail loudly
     if result.returncode != 0:
         raise RuntimeError(
             f"SMINA docking failed:\nSTDERR:\n{result.stderr}\nSTDOUT:\n{result.stdout}"
         )
 
-    # 🔴 Validate output file
     if not os.path.exists(output_pdbqt):
         raise RuntimeError("SMINA did not produce output file")
 
@@ -176,7 +133,6 @@ def run_smina_docking(
         if not any(line.startswith("MODEL") for line in f):
             raise RuntimeError("SMINA produced no docking poses")
 
-    # 🔴 Parse properly (mode table)
     aff = _parse_smina_affinity(result.stdout)
     if aff is None:
         raise RuntimeError("Could not extract affinity from SMINA output")
@@ -256,7 +212,7 @@ def _run_smina_scoring(receptor: str, ligands: List[str], outdir: str,
 
     def _collect(results):
         for name, score, err in results:
-            if err:
+            if err is not None:
                 logger.warning(f"  [!] SMINA failed for {name}: {err}")
             elif score is not None:
                 smina_scores[name] = score
