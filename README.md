@@ -104,6 +104,8 @@ Direct use (inside the image or with tools on `PATH`):
 | `--auto-flexible N` | Auto-select N flexible residues | none |
 | `--consensus` | Vina + SMINA consensus scoring (needs SMINA on PATH) | off |
 | `--smina-only` | Rank with SMINA only | off |
+| `--consensus-mode {redock,score}` | With `--consensus`: `redock` runs a full SMINA search per ligand; `score` only scores each ligand's best Vina pose (about 200x faster) | `redock` |
+| `--smina-scoring {default,vinardo}` | With `--consensus`: SMINA scoring function. SMINA's `default` is the Vina function, so its agreement with Vina is not independent; `vinardo` is a different function | `default` |
 | `--version` | Print version and exit | — |
 
 ## Environment variables

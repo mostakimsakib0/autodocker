@@ -3,12 +3,15 @@
 Both modules run the same scenario with every heavy collaborator stubbed
 (main() reads them from its own module namespace at call time). The log
 transcript, the stub call sequence, the files written and the exit code must
-be identical. The only approved difference is the encoding of the files
-runner writes itself, asserted separately.
+be identical. The approved differences: the encoding of the files runner
+writes itself, and what a --consensus run now says about its scorer agreement
+(_with_approved_consensus_changes); both are asserted explicitly.
 """
 import builtins
+import csv
 import logging
 import os
+import re
 import shutil
 
 import pytest
@@ -213,11 +216,47 @@ SCENARIOS = {
 }
 
 
+DEFAULT_SCORING_WARNING = (
+    "WARNING", "[!] SMINA's default scoring function is the Vina function: the Vina/SMINA rho "
+    "is not independent agreement (--smina-scoring vinardo uses a different function)")
+DEFAULT_REDOCK_BASIS = (
+    b"Vina vs SMINA (default scoring) independent re-dock.\n"
+    b"# SMINA's default scoring function is the Vina scoring function, so this rho mostly "
+    b"reflects search reproducibility and is not independent agreement between two scoring "
+    b"functions.\n")
+
+
+def _with_approved_consensus_changes(before):
+    """The reference run, rewritten the way a default --consensus run is now approved to differ."""
+    logs = list(before["logs"])
+    logs.insert(logs.index(("INFO", "[PHASE 4] Consensus Scoring")) + 1, DEFAULT_SCORING_WARNING)
+    old = before["files"]["consensus_ranking.csv"]
+    new = re.sub(rb"; Vina vs SMINA rank correlation \(citable metric\)\.\n",
+                 b"; " + DEFAULT_REDOCK_BASIS, old)
+    new = re.sub(rb"(undefined \(n=\d+\))\.\n", rb"\1; Vina vs SMINA (default scoring) "
+                 rb"independent re-dock.\n", new)
+    assert new != old, "footer not found in the reference output"
+    calls = []
+    for call in before["calls"]:
+        if call[0] == "generate_html_report":
+            kwargs = dict(call[2])
+            kwargs["meta"] = {**kwargs["meta"], "Consensus mode": "redock",
+                              "SMINA scoring function": "default"}
+            kwargs["scorer_agreement"] = {**kwargs["scorer_agreement"], "mode": "redock",
+                                          "scoring": "default"}
+            call = (call[0], call[1], kwargs)
+        calls.append(call)
+    return {**before, "logs": logs, "calls": calls,
+            "files": {**before["files"], "consensus_ranking.csv": new}}
+
+
 @pytest.mark.parametrize("name", sorted(SCENARIOS))
 def test_main_matches_reference(name, tmp_path, monkeypatch, caplog):
     scenario = SCENARIOS[name]
     before = _run(reference, scenario, tmp_path, monkeypatch, caplog)
     after = _run(runner, scenario, tmp_path, monkeypatch, caplog)
+    if name in ("consensus", "consensus_unicode_pair"):
+        before = _with_approved_consensus_changes(before)
     assert after["logs"] == before["logs"]
     assert after["calls"] == before["calls"]
     assert after["files"] == before["files"]
@@ -271,13 +310,65 @@ def test_runner_writes_its_own_files_as_utf8(tmp_path, monkeypatch, caplog):
     assert set(written.values()) == {"utf-8"}
 
 
-@pytest.mark.parametrize("flag", ["--help", "--version"])
-def test_cli_text_is_unchanged(flag, monkeypatch, capsys):
-    texts = []
-    for module in (reference, runner):
-        monkeypatch.setattr("sys.argv", ["runner", flag])
-        with pytest.raises(SystemExit) as exit_info:
-            module.main()
-        assert exit_info.value.code == 0
-        texts.append(capsys.readouterr().out)
-    assert texts[0] == texts[1] and texts[0]
+def _cli_text(module, flag, monkeypatch, capsys):
+    monkeypatch.setattr("sys.argv", ["runner", flag])
+    with pytest.raises(SystemExit) as exit_info:
+        module.main()
+    assert exit_info.value.code == 0
+    return capsys.readouterr().out
+
+
+def test_version_text_is_unchanged(monkeypatch, capsys):
+    before = _cli_text(reference, "--version", monkeypatch, capsys)
+    assert _cli_text(runner, "--version", monkeypatch, capsys) == before and before
+
+
+def test_help_differs_only_by_the_two_new_options(monkeypatch, capsys):
+    before = _cli_text(reference, "--help", monkeypatch, capsys)
+    after = _cli_text(runner, "--help", monkeypatch, capsys)
+    # The usage line re-wraps with two more options; the option descriptions must match exactly.
+    options = lambda text: text.split("\noptions:\n", 1)[1]
+    new_block = re.search(r"  --consensus-mode .*?(?=  -v, --verbose)", options(after), re.S)
+    assert new_block and "--smina-scoring" in new_block.group(0)
+    assert options(after).replace(new_block.group(0), "") == options(before)
+
+
+CONSENSUS_ARGV = ["--consensus", "--consensus-mode", "score", "--smina-scoring", "vinardo"]
+CONSENSUS_RESULTS = {"smina_scores": SMINA_SCORES,
+                     "results": [("ligA", -7.5), ("ligB", None), ("ligC", -6.1), ("ligéα", -5.0)]}
+
+
+def test_vinardo_score_mode_is_passed_down_and_recorded(tmp_path, monkeypatch, caplog):
+    run = _run(runner, {"argv": CONSENSUS_ARGV, **CONSENSUS_RESULTS}, tmp_path, monkeypatch, caplog)
+    scoring_call = next(c for c in run["calls"] if c[0] == "_run_smina_scoring")
+    assert scoring_call[2]["mode"] == "score" and scoring_call[2]["scoring"] == "vinardo"
+    logs = run["logs"]
+    assert ("INFO", "[*] Consensus mode: score; SMINA scoring: vinardo") in logs
+    assert DEFAULT_SCORING_WARNING not in logs
+    footer = run["files"]["consensus_ranking.csv"].decode("utf-8")
+    assert "Vina vs SMINA-vinardo scoring of the same pose." in footer
+    assert "Both functions evaluate the same Vina pose" in footer
+    report_call = next(c for c in run["calls"] if c[0] == "generate_html_report")[2]
+    assert report_call["meta"]["Consensus mode"] == "score"
+    assert report_call["meta"]["SMINA scoring function"] == "vinardo"
+    assert report_call["scorer_agreement"]["mode"] == "score"
+    assert report_call["scorer_agreement"]["scoring"] == "vinardo"
+
+
+def test_vinardo_consensus_is_a_rank_fraction_not_a_raw_mean(tmp_path, monkeypatch, caplog):
+    run = _run(runner, {"argv": CONSENSUS_ARGV, **CONSENSUS_RESULTS}, tmp_path, monkeypatch, caplog)
+    lines = run["files"]["consensus_ranking.csv"].decode("utf-8").splitlines()
+    rows = list(csv.reader(l for l in lines if l and not l.startswith("#")))[1:]
+    # ligA is best for both scorers (rank 1 of 2 -> 0.5), ligC second (1.0); raw means would be -7.75 / -6.0.
+    assert [(r[0], float(r[3])) for r in rows] == [("ligA", 0.5), ("ligC", 1.0)]
+
+
+@pytest.mark.parametrize("extra", [
+    ["--consensus-mode", "score"],
+    ["--smina-scoring", "vinardo"],
+    ["--consensus", "--smina-only", "--smina-scoring", "vinardo"],
+    ["--consensus", "--consensus-mode", "score", "--flexibility", "3"],
+], ids=["mode-without-consensus", "scoring-without-consensus", "with-smina-only", "score-with-flexible"])
+def test_unsupported_flag_combinations_stop_before_any_work(extra, tmp_path, monkeypatch, caplog):
+    run = _run(runner, {"argv": extra}, tmp_path, monkeypatch, caplog)
+    assert run["code"] == 2 and run["calls"] == []

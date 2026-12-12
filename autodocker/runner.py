@@ -149,9 +149,12 @@ from vspipeline.flexible import (
 )
 from vspipeline.consensus import (
     _run_smina_scoring,
+    agreement_basis,
     consensus_rank,
+    consensus_scores,
     run_smina_docking,
     scorer_agreement_spearman,
+    smina_rescore_pose,
 )
 from vspipeline.charges import (
     _assign_simple_charges,
@@ -303,6 +306,14 @@ def _build_parser() -> argparse.ArgumentParser:
                         help="Run consensus scoring (Vina + SMINA)")
     parser.add_argument("--smina-only", action="store_true",
                         help="Use SMINA scoring instead of Vina")
+    parser.add_argument("--consensus-mode", choices=("redock", "score"), default="redock",
+                        help="With --consensus: 'redock' runs a full SMINA search per ligand "
+                             "(default); 'score' only scores each ligand's best Vina pose "
+                             "(about 200x faster)")
+    parser.add_argument("--smina-scoring", choices=("default", "vinardo"), default="default",
+                        help="With --consensus: SMINA scoring function. SMINA's 'default' is "
+                             "the Vina function, so its agreement with Vina is not independent; "
+                             "use 'vinardo' for a different function")
 
     parser.add_argument("-v", "--verbose",
                         action="store_true", help="Debug logging")
@@ -473,11 +484,13 @@ def _write_smina_only(args, smina_scores, results):
 
 
 def _write_consensus(args, smina_scores, results):
-    rows = []
+    pairs = []
     for name, vina_score in results:
         smina_score = smina_scores.get(name)
         if vina_score is not None and smina_score is not None:
-            rows.append((name, consensus_rank(vina_score, smina_score)))
+            pairs.append((name, vina_score, smina_score))
+    rows = list(zip((name for name, _, _ in pairs), consensus_scores(
+        pairs, rank_normalize=args.smina_scoring != "default")))
 
     path = os.path.join(args.output, "consensus_ranking.csv")
     with open(path, "w", newline="", encoding="utf-8") as f:
@@ -493,19 +506,20 @@ def _write_consensus(args, smina_scores, results):
     # Global, citable scorer concordance (Spearman rank correlation).
     rho, n_agree = scorer_agreement_spearman([row["vina"] for _, row in rows],
                                              [row["smina"] for _, row in rows])
+    label, caveat = agreement_basis(args.consensus_mode, args.smina_scoring)
     try:
         with open(path, "a", newline="", encoding="utf-8") as f:
             f.write("\n")
             if rho is not None:
                 f.write(f"# Global scorer agreement: Spearman rho "
-                        f"= {rho:.3f} (n={n_agree}); Vina vs SMINA "
-                        f"rank correlation (citable metric).\n")
+                        f"= {rho:.3f} (n={n_agree}); {label}.\n# {caveat}\n")
             else:
-                f.write(f"# Global scorer agreement: undefined (n={n_agree}).\n")
+                f.write(f"# Global scorer agreement: undefined (n={n_agree}); {label}.\n")
     except Exception as e:
         logger.warning(f"Could not append agreement summary: {e}")
     logger.info(f"[✔] Consensus ranking saved: {path} ({len(rows)} ligands)")
-    return {"rho": rho, "n": n_agree}
+    return {"rho": rho, "n": n_agree, "mode": args.consensus_mode,
+            "scoring": args.smina_scoring}
 
 
 def _run_consensus(args, dock_receptor, ligands, grid_box, vina_params, results):
@@ -516,9 +530,18 @@ def _run_consensus(args, dock_receptor, ligands, grid_box, vina_params, results)
                 "--smina-only requested but SMINA binary not found in PATH")
         logger.warning("[!] SMINA not found - continuing with Vina-only ranking")
         return results, None
+    options = {}
+    if args.consensus_mode != "redock" or args.smina_scoring != "default":
+        logger.info(f"[*] Consensus mode: {args.consensus_mode}; "
+                    f"SMINA scoring: {args.smina_scoring}")
+        options = {"mode": args.consensus_mode, "scoring": args.smina_scoring}
+    if args.smina_scoring == "default" and not args.smina_only:
+        logger.warning("[!] SMINA's default scoring function is the Vina function: the "
+                       "Vina/SMINA rho is not independent agreement "
+                       "(--smina-scoring vinardo uses a different function)")
     smina_scores = _run_smina_scoring(
         dock_receptor, ligands, args.output, grid_box, vina_params,
-        num_processes=args.processes)
+        num_processes=args.processes, **options)
     if args.smina_only:
         return _write_smina_only(args, smina_scores, results), None
     return results, _write_consensus(args, smina_scores, results)
@@ -583,7 +606,14 @@ def _log_outputs(args, analyzer, protein_prep, lib_manager, html_report_file,
 def main():
     global VINA, VINA_PRIMARY, VINA_FALLBACK, COMMAND_TIMEOUT
 
-    args = _build_parser().parse_args()
+    parser = _build_parser()
+    args = parser.parse_args()
+    if args.consensus_mode != "redock" or args.smina_scoring != "default":
+        if not args.consensus or args.smina_only:
+            parser.error("--consensus-mode and --smina-scoring apply only to --consensus "
+                         "(not --smina-only)")
+        if args.consensus_mode == "score" and args.flexibility:
+            parser.error("--consensus-mode score is not supported with flexible docking")
     if args.vina_bin:
         VINA = VINA_PRIMARY = VINA_FALLBACK = args.vina_bin
     COMMAND_TIMEOUT = args.timeout
@@ -659,18 +689,22 @@ def main():
         # ranking.csv must exist before the report reads it.
         if args.html_report:
             logger.info("[*] Generating professional HTML report...")
+            meta = {
+                "Protein (receptor)": os.path.basename(args.receptor),
+                "Ligand library": args.library,
+                "Ligands screened": len(results),
+                "Top N reported": args.top_n,
+                "Exhaustiveness": args.exhaustiveness,
+                "Seed": args.seed,
+            }
+            if scorer_agreement:
+                meta["Consensus mode"] = args.consensus_mode
+                meta["SMINA scoring function"] = args.smina_scoring
             generate_html_report(
                 os.path.join(args.output, 'ranking.csv'),
                 os.path.join(args.output, "docked"), html_report_file,
                 receptor_pdbqt=protein_prep.receptor_pdbqt,
-                meta={
-                    "Protein (receptor)": os.path.basename(args.receptor),
-                    "Ligand library": args.library,
-                    "Ligands screened": len(results),
-                    "Top N reported": args.top_n,
-                    "Exhaustiveness": args.exhaustiveness,
-                    "Seed": args.seed,
-                },
+                meta=meta,
                 grid_file=protein_prep.grid_conf,
                 scorer_agreement=scorer_agreement,
                 rmsd_threshold=args.rmsd_threshold)

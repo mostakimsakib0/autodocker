@@ -20,6 +20,7 @@ from datetime import datetime
 from typing import Dict, List, Optional, Tuple
 
 import runner  # noqa: E402  (owns the tool-path globals; read at call time)
+from vspipeline.consensus import agreement_basis  # noqa: E402
 
 logger = logging.getLogger(__name__)
 
@@ -346,10 +347,20 @@ def _agreement_section(scorer_agreement: Optional[Dict]) -> str:
                 else "weak" if magnitude >= 0.2 else "negligible")
     direction = ("concordant" if rho > 0 else
                  "discordant" if rho < 0 else "uncorrelated")
+    # Runs from runner.py say how the two scores were made; callers that pass
+    # only rho and n keep the original text.
+    if "mode" in scorer_agreement:
+        label, caveat = agreement_basis(scorer_agreement["mode"], scorer_agreement["scoring"])
+        title, lead, closing = _esc(label), "The two scorers are", _esc(caveat)
+    else:
+        title, lead = "Vina vs SMINA", "The two scoring functions are"
+        closing = ("This &rho; is the\n                statistically grounded agreement "
+                   "metric and may be reported as\n                such.")
     return _AGREEMENT.format(
         rho_card=_stat_card(f"{rho:.3f}", "Spearman &rho;"),
         n_card=_stat_card(int(scorer_agreement.get("n", 0)), "Paired ligands (n)"),
-        strength=strength, direction=direction, magnitude=magnitude)
+        strength=strength, direction=direction, magnitude=magnitude,
+        title=title, lead=lead, closing=closing)
 
 
 def _top_row(rank, lig, affinity):
@@ -770,17 +781,15 @@ _VIEWER_HTML = """
 
 _AGREEMENT = """
             <div class="section" id="agreement">
-                <h2>🤝 Scorer Agreement (Vina vs SMINA)</h2>
+                <h2>🤝 Scorer Agreement ({title})</h2>
                 <p class="muted"><em>Global, citable measure of scorer concordance
                 across the screen (Spearman rank correlation).</em></p>
                 <div class="stat-grid">
                     {rho_card}
                     {n_card}
                 </div>
-                <p>The two scoring functions are <strong>{strength}
-                {direction}</strong> (|&rho;| = {magnitude:.3f}). This &rho; is the
-                statistically grounded agreement metric and may be reported as
-                such.</p>
+                <p>{lead} <strong>{strength}
+                {direction}</strong> (|&rho;| = {magnitude:.3f}). {closing}</p>
                 <p class="muted"><small>Note: the per-ligand
                 <code>Agreement (heuristic)</code> column in
                 <code>consensus_ranking.csv</code> is only a quick UI indicator

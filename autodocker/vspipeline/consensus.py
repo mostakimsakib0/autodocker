@@ -4,6 +4,7 @@ import logging
 import os
 import re
 import subprocess
+import tempfile
 from multiprocessing import Pool
 from typing import Dict, List, Optional, Tuple
 
@@ -28,6 +29,50 @@ def consensus_rank(vina_affinity: float, smina_affinity: Optional[float]) -> Dic
         'consensus': (vina_affinity + smina_affinity) / 2,
         'agreement': max(0, 100 - abs(vina_affinity - smina_affinity) * 10),
     }
+
+
+def consensus_scores(pairs: List[Tuple[str, float, float]],
+                     rank_normalize: bool = False) -> List[Dict]:
+    """Consensus dicts (same shape as :func:`consensus_rank`) for (name, vina, smina) triples.
+
+    Scorers on one scale (SMINA's default scoring is the Vina function) are
+    averaged raw, exactly as :func:`consensus_rank` does. A different function
+    such as vinardo is not on the Vina scale, so each score becomes its rank
+    fraction (rank / n, 1 = best, ties share the mean rank) before averaging.
+    ``consensus`` is then a mean rank fraction, not kcal/mol, and ``agreement``
+    is 100 - 100 * |rank fraction difference|.
+    """
+    if not rank_normalize:
+        return [consensus_rank(vina, smina) for _, vina, smina in pairs]
+    n = len(pairs)
+    vina_ranks = _rankdata([vina for _, vina, _ in pairs])
+    smina_ranks = _rankdata([smina for _, _, smina in pairs])
+    rows = []
+    for (_, vina, smina), rv, rs in zip(pairs, vina_ranks, smina_ranks):
+        fv, fs = rv / n, rs / n
+        rows.append({'vina': vina, 'smina': smina, 'consensus': (fv + fs) / 2,
+                     'agreement': max(0, 100 - abs(fv - fs) * 100)})
+    return rows
+
+
+def agreement_basis(mode: str, scoring: str) -> Tuple[str, str]:
+    """(what the rho compares, what it does not show) for the report and the CSV footer."""
+    same_pose = mode == "score"
+    default = scoring == "default"
+    function = "SMINA (default scoring)" if default else f"SMINA-{scoring}"
+    label = (f"Vina vs {function} scoring of the same pose" if same_pose
+             else f"Vina vs {function} independent re-dock")
+    if default:
+        caveat = ("SMINA's default scoring function is the Vina scoring function, so this rho "
+                  + ("is close to 1 by construction" if same_pose else
+                     "mostly reflects search reproducibility")
+                  + " and is not independent agreement between two scoring functions.")
+    elif same_pose:
+        caveat = ("Both functions evaluate the same Vina pose: this compares two scoring "
+                  "functions, not two independent searches.")
+    else:
+        caveat = "Independent pose search and a different scoring function."
+    return label, caveat
 
 
 def _rankdata(values: List[float]) -> List[float]:
@@ -91,6 +136,7 @@ def run_smina_docking(
     sx: float, sy: float, sz: float,
     exhaustiveness: int = 8,
     seed: Optional[int] = None,
+    scoring: Optional[str] = None,
 ) -> Optional[float]:
     """Run SMINA docking and return best affinity."""
     if runner.SMINA is None:
@@ -113,6 +159,8 @@ def run_smina_docking(
     ]
     if seed is not None:
         cmd += ["--seed", str(seed)]
+    if scoring and scoring != "default":
+        cmd += ["--scoring", scoring]
 
     result = subprocess.run(
         cmd,
@@ -174,14 +222,59 @@ def _parse_smina_affinity(stdout: str) -> Optional[float]:
     return None
 
 
+def smina_rescore_pose(receptor: str, pose_pdbqt: str, scoring: Optional[str] = None) -> float:
+    """Score one existing pose with SMINA: no search, no minimization."""
+    if runner.SMINA is None:
+        raise RuntimeError("SMINA not available")
+    cmd = [runner.SMINA, "-r", receptor, "-l", pose_pdbqt, "--score_only"]
+    if scoring and scoring != "default":
+        cmd += ["--scoring", scoring]
+    result = subprocess.run(cmd, capture_output=True, text=True, timeout=runner.COMMAND_TIMEOUT)
+    if result.returncode != 0:
+        raise RuntimeError(
+            f"SMINA scoring failed:\nSTDERR:\n{result.stderr}\nSTDOUT:\n{result.stdout}")
+    match = re.search(r"Affinity:\s*(-?\d+(?:\.\d+)?)", result.stdout)
+    if match is None:
+        raise RuntimeError("Could not extract affinity from SMINA --score_only output")
+    return float(match.group(1))
+
+
+def _first_model(pdbqt_path: str) -> str:
+    """Text of model 1 (Vina's best pose) without the MODEL/ENDMDL lines."""
+    lines = []
+    with open(pdbqt_path) as f:
+        for line in f:
+            if line.startswith("ENDMDL"):
+                break
+            if not line.startswith("MODEL"):
+                lines.append(line)
+    return "".join(lines)
+
+
+def _smina_rescore_one(task):
+    """Worker: score ligand ``lig``'s best Vina pose with SMINA."""
+    receptor, lig, vina_out, scoring = task
+    name = os.path.basename(lig).replace(".pdbqt", "")
+    try:
+        with tempfile.TemporaryDirectory() as tmp:
+            pose = os.path.join(tmp, name + "_best.pdbqt")
+            with open(pose, "w") as f:
+                f.write(_first_model(vina_out))
+            return name, smina_rescore_pose(receptor, pose, scoring), None
+    except Exception as e:
+        return name, None, str(e)
+
+
 def _smina_score_one(task):
     """Worker: dock a single ligand with SMINA. Picklable for Pool."""
-    receptor, lig, out, cx, cy, cz, sx, sy, sz, exhaustiveness, seed = task
+    receptor, lig, out, cx, cy, cz, sx, sy, sz, exhaustiveness, seed, *extra = task
     name = os.path.basename(lig).replace(".pdbqt", "")
+    # Only passed when set, so the default call is the one it always was.
+    options = {"scoring": extra[0]} if extra else {}
     try:
         score = run_smina_docking(
             receptor, lig, out, cx, cy, cz, sx, sy, sz,
-            exhaustiveness=exhaustiveness, seed=seed)
+            exhaustiveness=exhaustiveness, seed=seed, **options)
     except Exception as e:
         return name, None, str(e)
     return name, score, None
@@ -190,8 +283,13 @@ def _smina_score_one(task):
 def _run_smina_scoring(receptor: str, ligands: List[str], outdir: str,
                        grid: Tuple[float, float, float, float, float, float],
                        vina_params: Dict,
-                       num_processes: int = 1) -> Dict[str, float]:
+                       num_processes: int = 1,
+                       mode: str = "redock",
+                       scoring: str = "default") -> Dict[str, float]:
     """Run SMINA scoring for every ligand. Returns {name: smina_affinity}.
+
+    ``mode="redock"`` runs a full SMINA search per ligand. ``mode="score"``
+    only scores each ligand's best Vina pose (``docked/<name>_out.pdbqt``).
 
     Per-ligand failures are logged and skipped (never fatal). Docking is
     parallelized with a process pool (like Vina) when ``num_processes > 1``.
@@ -203,10 +301,11 @@ def _run_smina_scoring(receptor: str, ligands: List[str], outdir: str,
     dock_dir = os.path.join(outdir, "docked")
     os.makedirs(dock_dir, exist_ok=True)
 
+    extra = () if scoring == "default" else (scoring,)
     tasks = [
         (receptor, lig, os.path.join(dock_dir, os.path.basename(lig)
          .replace(".pdbqt", "") + "_smina.pdbqt"),
-         cx, cy, cz, sx, sy, sz, exhaustiveness, seed)
+         cx, cy, cz, sx, sy, sz, exhaustiveness, seed, *extra)
         for lig in ligands
     ]
 
@@ -217,7 +316,12 @@ def _run_smina_scoring(receptor: str, ligands: List[str], outdir: str,
             elif score is not None:
                 smina_scores[name] = score
 
-    if num_processes > 1:
+    if mode == "score":
+        # ~0.07 s per ligand measured, less than starting a pool: always serial.
+        _collect(_smina_rescore_one((receptor, lig, os.path.join(
+            dock_dir, os.path.basename(lig).replace(".pdbqt", "") + "_out.pdbqt"), scoring))
+            for lig in ligands)
+    elif num_processes > 1:
         try:
             with Pool(num_processes) as pool:
                 _collect(pool.imap_unordered(_smina_score_one, tasks))
