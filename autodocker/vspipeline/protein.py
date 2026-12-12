@@ -1,39 +1,21 @@
 #!/usr/bin/env python3
-"""PROTEIN PREPARATION.
+"""Receptor preparation, fpocket pocket detection and docking-box files.
 
-Split out of runner.py (behavior-preserving refactor). All cross-module
-references go through the ``runner`` namespace at call time so the public
-entry point and its monkeypatch surface stay unchanged.
+Tool paths and shared helpers are looked up through ``runner`` at call time so
+tests and callers can monkeypatch them there.
 """
+import csv
+import logging
 import os
 import re
-import csv
-import json
-import math
-import time
-import shlex
-import uuid
 import shutil
-import fnmatch
-import glob
-import html
-import statistics
-import subprocess
-import logging
-from collections import defaultdict
-from datetime import datetime
 from pathlib import Path
-from typing import List, Tuple, Optional, Dict
-from urllib.parse import quote
-from multiprocessing import Pool, cpu_count as mp_cpu_count
+from typing import Dict, List, Optional, Tuple
 
-# The runner module owns the tool-path globals (OBABEL, VINA*, SMINA,
-# COMMAND_TIMEOUT) and every public name; import it lazily-safe: during the
-# initial import of runner this binds the partially-initialized module
-# object, which is fine because attributes are only accessed at call time.
-import runner  # noqa: E402
+import runner  # noqa: E402  (partially initialised during runner's own import; only used at call time)
 
 logger = logging.getLogger(__name__)
+
 
 class ProteinPreparation:
     """Advanced protein preparation with chain selection."""
@@ -56,7 +38,8 @@ class ProteinPreparation:
             raise PermissionError(f"Cannot read protein file: {self.pdb_file}")
 
         try:
-            count = sum(1 for l in open(self.pdb_file) if l.startswith("ATOM"))
+            with open(self.pdb_file) as f:
+                count = sum(1 for line in f if line.startswith("ATOM"))
         except IOError as e:
             raise IOError(f"Error reading protein file: {e}")
 
@@ -89,21 +72,15 @@ class ProteinPreparation:
 
         kept_atoms = 0
         skipped_hetero = 0
+        wanted = set(selected_chains)
         try:
-            with open(self.pdb_file, "r") as src, open(self.pdb_clean, "w") as dst:
+            with open(self.pdb_file, "r") as src, \
+                    open(self.pdb_clean, "w", encoding="utf-8") as dst:
                 for line in src:
-                    if line.startswith("ATOM"):
-                        if len(line) > 21:
-                            chain = line[21].strip() or "A"
-                            if chain in selected_chains:
-                                dst.write(line)
-                                kept_atoms += 1
-                    elif keep_hetero and line.startswith("HETATM"):
-                        if len(line) > 21:
-                            chain = line[21].strip() or "A"
-                            if chain in selected_chains:
-                                dst.write(line)
-                                kept_atoms += 1
+                    if line.startswith("ATOM") or (keep_hetero and line.startswith("HETATM")):
+                        if len(line) > 21 and (line[21].strip() or "A") in wanted:
+                            dst.write(line)
+                            kept_atoms += 1
                     elif line.startswith("HETATM"):
                         skipped_hetero += 1
                     elif line.startswith(("TER", "END")):
@@ -117,7 +94,7 @@ class ProteinPreparation:
                 f"Selected chain(s) '{', '.join(selected_chains)}' have no atoms in {self.pdb_file}")
 
         try:
-            # Use basic obabel conversion; QuickVina-compatible PDBQT format
+            # -c centers the receptor at the origin; see frame_offset().
             runner.run([
                 runner.OBABEL,
                 "-ipdb", self.pdb_clean,
@@ -227,6 +204,7 @@ class ProteinPreparation:
         pocket_info = self._parse_fpocket_info(info_file)
         pockets = []
 
+        # listdir order is kept: it breaks ties between otherwise equal pockets.
         for f in os.listdir(pocket_dir):
             match = re.match(r"pocket(\d+)_atm\.pdb$", f)
             if not match:
@@ -237,27 +215,22 @@ class ProteinPreparation:
 
             try:
                 xs, ys, zs = runner.parse_pdb_coords(p)
-                size = (max(xs) - min(xs)) * \
-                    (max(ys) - min(ys)) * (max(zs) - min(zs))
-                data = dict(pocket_info.get(number, {}))
-                data.update({
-                    "number": number,
-                    "file": f,
-                    "path": p,
-                    "box_volume": size,
-                })
-                pockets.append(data)
             except ValueError:
                 continue
+            pockets.append({
+                **pocket_info.get(number, {}),
+                "number": number,
+                "file": f,
+                "path": p,
+                "box_volume": (max(xs) - min(xs)) * (max(ys) - min(ys)) * (max(zs) - min(zs)),
+            })
 
         if not pockets:
             logger.warning("No valid pockets found. Using fallback grid.")
             return 0, 0, 0, 24, 24, 24
 
-        # FIXED: Sort by SCORE first (binding pocket quality), then druggability
-        # Previously: sorted by druggability_score first, which selected worst-scoring
-        # pocket (Pocket 4) over best-scoring pocket (Pocket 1) when druggability was slightly higher.
-        # New behavior: Best-scoring pocket wins, with druggability as tiebreaker.
+        # Score first: ranking by druggability first picked a worse-scoring
+        # pocket whenever its druggability was slightly higher.
         pockets.sort(key=lambda p: (
             p.get("score", -1),
             p.get("druggability_score", -1),
@@ -282,8 +255,11 @@ class ProteinPreparation:
             )
 
         selected_numbers = self._parse_pocket_selection(pocket_spec, pockets)
-        selected = [p for p in pockets if p["number"] in selected_numbers]
-        selected.sort(key=lambda p: selected_numbers.index(p["number"]))
+        rank = {}
+        for i, n in enumerate(selected_numbers):
+            rank.setdefault(n, i)
+        selected = sorted((p for p in pockets if p["number"] in rank),
+                          key=lambda p: rank[p["number"]])
 
         selected_names = ", ".join(f"pocket{p['number']}" for p in selected)
         logger.info(
@@ -306,7 +282,7 @@ class ProteinPreparation:
         path = os.path.join(self.outdir, "frame_offset.txt")
         try:
             dx, dy, dz = self.frame_offset()
-            with open(path, "w") as f:
+            with open(path, "w", encoding="utf-8") as f:
                 f.write(
                     "# receptor.pdbqt, grid.conf and docked poses are centered at the\n"
                     "# origin (obabel -c). Add this offset to their coordinates to\n"
@@ -366,7 +342,7 @@ class ProteinPreparation:
 
     def _write_pocket_summary(self, pockets: List[Dict]):
         try:
-            with open(self.pocket_summary_file, "w", newline="") as f:
+            with open(self.pocket_summary_file, "w", newline="", encoding="utf-8") as f:
                 writer = csv.writer(f)
                 writer.writerow([
                     "Pocket", "Score", "Druggability_Score", "Volume",
@@ -437,7 +413,7 @@ class ProteinPreparation:
                    sx: float, sy: float, sz: float):
         """Write AutoDock Vina grid configuration."""
         try:
-            with open(self.grid_conf, "w") as f:
+            with open(self.grid_conf, "w", encoding="utf-8") as f:
                 f.write(f"""center_x = {cx}
 center_y = {cy}
 center_z = {cz}
@@ -455,8 +431,8 @@ size_z = {sz}
     def write_grid_box_script(self, cx: float, cy: float, cz: float,
                               sx: float, sy: float, sz: float):
         """Write a PyMOL script that visualizes the final docking box."""
-        _dir = os.path.dirname(os.path.abspath(self.grid_box_script))
-        pdb_relpath = os.path.relpath(self.receptor_pdbqt, _dir)
+        pdb_relpath = os.path.relpath(
+            self.receptor_pdbqt, os.path.dirname(os.path.abspath(self.grid_box_script)))
 
         x0, x1 = cx - sx / 2, cx + sx / 2
         y0, y1 = cy - sy / 2, cy + sy / 2
@@ -470,48 +446,31 @@ size_z = {sz}
             (4, 5), (5, 6), (6, 7), (7, 4),
             (0, 4), (1, 5), (2, 6), (3, 7),
         ]
+        cgo = ["COLOR, 0.0, 1.0", "LINEWIDTH, 3.0", "BEGIN, LINES"]
+        cgo += [f"VERTEX, {x:7.3f}, {y:7.3f}, {z:7.3f}"
+                for edge in edges for x, y, z in (vertices[edge[0]], vertices[edge[1]])]
+        cgo.append("END")
+        box = ",\n       ".join(cgo)
 
-        def generate_box(): return ',\n       '.join(
-            map(lambda x: ', '.join(x), (
-                ('COLOR', '0.0', '1.0'),
-                ('LINEWIDTH', '3.0'),
-                ('BEGIN', 'LINES'),
-                *(
-                    vertex
-                    for edge in edges
-                    for vertex in map(
-                        lambda points: (
-                            'VERTEX',
-                            f'{points[0]:7.3f}',
-                            f'{points[1]:7.3f}',
-                            f'{points[2]:7.3f}',
-                        ),
-                        (vertices[edge[0]], vertices[edge[1]])
-                    )
-                ),
-                ('END',),
-            ))
-        )
-
-        pml_lines = (
-            f'load {pdb_relpath}, receptor',
-            r'show cartoon, receptor',
-            r'',
-            r'python',
-            r'from pymol import cmd',
-            r'from pymol.cgo import *',
-            r'',
-            f'box = [{generate_box()}]',
-            r'cmd.load_cgo(box, "docking_grid")',
-            r'python end',
-            r'',
-            r'zoom all',
-            r''
-        )
+        pml = "\n".join((
+            f"load {pdb_relpath}, receptor",
+            "show cartoon, receptor",
+            "",
+            "python",
+            "from pymol import cmd",
+            "from pymol.cgo import *",
+            "",
+            f"box = [{box}]",
+            'cmd.load_cgo(box, "docking_grid")',
+            "python end",
+            "",
+            "zoom all",
+            "",
+        ))
 
         try:
-            with open(self.grid_box_script, "w") as f:
-                f.write('\n'.join(pml_lines))
+            with open(self.grid_box_script, "w", encoding="utf-8") as f:
+                f.write(pml)
                 logger.info(
                     f"[✔] Grid visualization script saved: {self.grid_box_script}")
         except IOError as e:
