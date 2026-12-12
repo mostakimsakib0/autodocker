@@ -1,37 +1,10 @@
 #!/usr/bin/env python3
-"""PHASE 2: SMART PREPROCESSING.
-
-Split out of runner.py (behavior-preserving refactor). All cross-module
-references go through the ``runner`` namespace at call time so the public
-entry point and its monkeypatch surface stay unchanged.
-"""
-import os
-import re
-import csv
-import json
-import math
-import time
-import shlex
-import uuid
-import shutil
-import fnmatch
-import glob
-import html
-import statistics
-import subprocess
+"""HETATM detection (waters, metals, cofactors) and re-attaching kept HETATM
+records to the receptor PDBQT."""
 import logging
-from collections import defaultdict
-from datetime import datetime
-from pathlib import Path
-from typing import List, Tuple, Optional, Dict
-from urllib.parse import quote
-from multiprocessing import Pool, cpu_count as mp_cpu_count
-
-# The runner module owns the tool-path globals (OBABEL, VINA*, SMINA,
-# COMMAND_TIMEOUT) and every public name; import it lazily-safe: during the
-# initial import of runner this binds the partially-initialized module
-# object, which is fine because attributes are only accessed at call time.
-import runner  # noqa: E402
+import math
+import re
+from typing import Dict, List, Optional, Tuple
 
 logger = logging.getLogger(__name__)
 
@@ -51,13 +24,19 @@ COFACTOR_RESNAMES = {
     "UDP", "UMP", "UTP", "CMP", "ACP", "COA", "THF", "H4B",
 }
 
+VINA_METAL_TYPE_MAP = {
+    "ZN": "Zn", "FE": "Fe", "CA": "Ca", "MG": "Mg", "MN": "Mn",
+    "CU": "Cu", "NI": "Ni", "CO": "Co", "HG": "Hg", "CD": "Cd",
+    "NA": "Na", "K": "K",
+}
+
+# Water oxygens are OA to match OpenBabel; other elements get conservative types.
+_ATOM_TYPES = {"O": "OA", "N": "NA", "S": "SA", "H": "HD", "C": "C"}
+
 
 def _parse_hetatm(line: str) -> Optional[Dict]:
-    """Parse a PDB HETATM line into a dict, or None if malformed.
-
-    Element is taken from the element column with fallback to the atom name
-    (many PDB files leave the element column blank).
-    """
+    """Parse a HETATM line, or None if malformed. Many PDBs leave the element
+    column blank, so the element falls back to the letters of the atom name."""
     if not line.startswith("HETATM"):
         return None
     try:
@@ -83,11 +62,9 @@ def _parse_hetatm(line: str) -> Optional[Dict]:
 
 
 def _iter_hetatm_residues(pdb_file: str, predicate) -> List[Dict]:
-    """Parse all HETATM residues from a PDB file matching ``predicate``.
+    """First HETATM record of each (chain, resnum, resname) matching ``predicate``.
 
-    Detection runs on the *original* PDB so HETATM records (waters, metal
-    ions, cofactors) are still present.
-    """
+    Runs on the original PDB: the cleaned copy has no HETATM records."""
     residues = []
     seen = set()
     try:
@@ -97,10 +74,9 @@ def _iter_hetatm_residues(pdb_file: str, predicate) -> List[Dict]:
                 if parsed is None or not predicate(parsed):
                     continue
                 key = (parsed["chain"], parsed["resnum"], parsed["resname"])
-                if key in seen:
-                    continue
-                seen.add(key)
-                residues.append(parsed)
+                if key not in seen:
+                    seen.add(key)
+                    residues.append(parsed)
     except Exception as e:
         logger.debug(f"Could not detect hetero residues in {pdb_file}: {e}")
     return residues
@@ -108,60 +84,36 @@ def _iter_hetatm_residues(pdb_file: str, predicate) -> List[Dict]:
 
 def detect_water_molecules(pdb_file: str, binding_site_coords: Tuple[float, float, float],
                            distance_threshold: float = 4.0) -> List[Dict]:
-    """Detect water molecules near the binding site.
-
-    Returns a list of residue dicts (chain/resnum/resname/coords) for waters
-    whose oxygen lies within ``distance_threshold`` A of the site center.
-    """
     cx, cy, cz = binding_site_coords
-    waters = []
-    for res in _iter_hetatm_residues(
-            pdb_file, lambda r: r["resname"] in WATER_RESNAMES):
-        x, y, z = res["coords"]
-        if math.sqrt((x - cx) ** 2 + (y - cy) ** 2 + (z - cz) ** 2) <= distance_threshold:
-            waters.append(res)
-    return waters
+    return [
+        res for res in _iter_hetatm_residues(
+            pdb_file, lambda r: r["resname"] in WATER_RESNAMES)
+        if math.sqrt((res["coords"][0] - cx) ** 2 + (res["coords"][1] - cy) ** 2
+                     + (res["coords"][2] - cz) ** 2) <= distance_threshold
+    ]
 
 
 def detect_metal_ions(pdb_file: str) -> List[Dict]:
-    """Detect metal ions in the protein. Returns list with ion info."""
-    metals = []
-    for res in _iter_hetatm_residues(
-            pdb_file, lambda r: r["element"] in METAL_ELEMENTS):
-        metals.append({
-            "element": res["element"],
-            "name": METAL_ELEMENTS[res["element"]],
-            "chain": res["chain"],
-            "resnum": res["resnum"],
-            "resname": res["resname"],
-            "coords": res["coords"],
-        })
-    return metals
+    return [
+        {"element": r["element"], "name": METAL_ELEMENTS[r["element"]],
+         "chain": r["chain"], "resnum": r["resnum"], "resname": r["resname"],
+         "coords": r["coords"]}
+        for r in _iter_hetatm_residues(
+            pdb_file, lambda r: r["element"] in METAL_ELEMENTS)
+    ]
 
 
 def detect_cofactors(pdb_file: str) -> List[Dict]:
-    """Detect cofactors/ligands already present in the protein."""
-    cofactors = []
-    for res in _iter_hetatm_residues(
-            pdb_file, lambda r: r["resname"] in COFACTOR_RESNAMES):
-        cofactors.append({
-            "name": res["resname"],
-            "chain": res["chain"],
-            "resnum": res["resnum"],
-            "coords": res["coords"],
-        })
-    return cofactors
-
-
-VINA_METAL_TYPE_MAP = {
-    "ZN": "Zn", "FE": "Fe", "CA": "Ca", "MG": "Mg", "MN": "Mn",
-    "CU": "Cu", "NI": "Ni", "CO": "Co", "HG": "Hg", "CD": "Cd",
-    "NA": "Na", "K": "K",
-}
+    return [
+        {"name": r["resname"], "chain": r["chain"], "resnum": r["resnum"],
+         "coords": r["coords"]}
+        for r in _iter_hetatm_residues(
+            pdb_file, lambda r: r["resname"] in COFACTOR_RESNAMES)
+    ]
 
 
 def _max_pdbqt_serial(pdbqt_file: str) -> int:
-    """Return the largest atom serial in a PDBQT file (0 if none)."""
+    """Largest atom serial in a PDBQT file (0 if none or unreadable)."""
     max_serial = 0
     try:
         with open(pdbqt_file, "r") as f:
@@ -177,37 +129,19 @@ def _max_pdbqt_serial(pdbqt_file: str) -> int:
 
 
 def _hetatm_to_pdbqt_line(parsed: Dict, serial: int) -> Optional[str]:
-    """Build a receptor PDBQT ATOM line for a kept HETATM record.
-
-    Water oxygens are typed OA (matching OpenBabel); metals use the element
-    symbol for the types Vina accepts; other elements get conservative
-    AutoDock types. Returns None for unsupported elements.
-    """
+    """Receptor PDBQT line for a HETATM record, None for unsupported elements."""
     element = parsed["element"]
-    if element == "O":
-        atom_type = "OA"
-    elif element == "N":
-        atom_type = "NA"
-    elif element == "S":
-        atom_type = "SA"
-    elif element == "H":
-        atom_type = "HD"
-    elif element == "C":
-        atom_type = "C"
-    elif element in VINA_METAL_TYPE_MAP:
-        atom_type = VINA_METAL_TYPE_MAP[element]
-    else:
+    atom_type = _ATOM_TYPES.get(element) or VINA_METAL_TYPE_MAP.get(element)
+    if atom_type is None:
         return None
 
     x, y, z = parsed["coords"]
     name = parsed["atom"] or element
-    resname = parsed["resname"]
-    chain = parsed["chain"]
-    resnum = parsed["resnum"]
-    # Column layout matches the AutoDock PDBQT convention Vina parses:
-    # coords at 31-38/39-46/47-54, charge at 69-76, atom type at 78-79.
+    # Columns follow the AutoDock PDBQT layout Vina parses: coords at 31-54,
+    # charge at 69-76, atom type at 78-79.
     return (
-        f"HETATM{serial:5d} {name:<4s} {resname:3s} {chain} {resnum:>3s}    "
+        f"HETATM{serial:5d} {name:<4s} {parsed['resname']:3s} {parsed['chain']} "
+        f"{parsed['resnum']:>3s}    "
         f"{x:8.3f}{y:8.3f}{z:8.3f}{1.00:6.2f}{20.00:6.2f}    {0.000:+.3f} {atom_type}\n"
     )
 
@@ -215,28 +149,20 @@ def _hetatm_to_pdbqt_line(parsed: Dict, serial: int) -> Optional[str]:
 def _append_hetatm_to_receptor(pdbqt_file: str, pdb_file: str,
                                keep_residues, selected_chains,
                                offset: Tuple[float, float, float] = (0.0, 0.0, 0.0)) -> int:
-    """Append PDBQT records for the selected HETATM residues to a receptor.
+    """Append the kept HETATM residues of the original PDB to the receptor PDBQT.
 
-    Works on the *original* PDB so the HETATM records still exist. ``offset``
-    is subtracted from each coordinate to move the atoms into the receptor
-    PDBQT's frame (it is centered by ``obabel -c``). Returns the number of
-    atoms appended. Existing protein charges are preserved.
-    """
+    ``offset`` is subtracted from each coordinate to land in the receptor's
+    frame (centered by ``obabel -c``). Appending keeps the protein charges
+    OpenBabel already assigned. Returns the number of atoms appended."""
     keep = set(keep_residues)
     serial = _max_pdbqt_serial(pdbqt_file) + 1
     appended = 0
 
-    with open(pdb_file, "r") as src, open(pdbqt_file, "a") as dst:
+    with open(pdb_file, "r") as src, open(pdbqt_file, "a", encoding="utf-8") as dst:
         for line in src:
-            if not line.startswith("HETATM"):
-                continue
             parsed = _parse_hetatm(line)
-            if parsed is None:
-                continue
-            if parsed["chain"] not in selected_chains:
-                continue
-            key = (parsed["chain"], parsed["resnum"], parsed["resname"])
-            if key not in keep:
+            if (parsed is None or parsed["chain"] not in selected_chains
+                    or (parsed["chain"], parsed["resnum"], parsed["resname"]) not in keep):
                 continue
             x, y, z = parsed["coords"]
             parsed["coords"] = (x - offset[0], y - offset[1], z - offset[2])
