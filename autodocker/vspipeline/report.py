@@ -5,33 +5,22 @@ Split out of runner.py (behavior-preserving refactor). All cross-module
 references go through the ``runner`` namespace at call time so the public
 entry point and its monkeypatch surface stay unchanged.
 """
-import os
-import re
 import csv
-import json
-import math
-import time
-import shlex
-import uuid
-import shutil
-import fnmatch
 import glob
 import html
-import statistics
-import subprocess
+import json
 import logging
+import math
+import os
+import re
+import statistics
+import time
 from collections import defaultdict
 from datetime import datetime
-from pathlib import Path
-from typing import List, Tuple, Optional, Dict
-from urllib.parse import quote
-from multiprocessing import Pool, cpu_count as mp_cpu_count
+from typing import Dict, List, Optional, Tuple
 
-# The runner module owns the tool-path globals (OBABEL, VINA*, SMINA,
-# COMMAND_TIMEOUT) and every public name; import it lazily-safe: during the
-# initial import of runner this binds the partially-initialized module
-# object, which is fine because attributes are only accessed at call time.
-import runner  # noqa: E402
+import runner  # noqa: E402  (owns the tool-path globals; read at call time)
+from vspipeline.consensus import agreement_basis  # noqa: E402
 
 logger = logging.getLogger(__name__)
 
@@ -40,191 +29,181 @@ try:
 except ModuleNotFoundError:
     np = None
 
+NGL_CDN_URL = "https://cdn.jsdelivr.net/npm/ngl@2.4.0/dist/ngl.min.js"
+TOP_HITS = 10
+
+# NGL's PDB parser chokes on PDBQT's ROOT/BRANCH bookkeeping records.
+_PDBQT_STRIP_PREFIXES = ("ROOT", "ENDROOT", "BRANCH", "ENDBRANCH", "TORSDOF")
+_PDBQT_KEEP_PREFIXES = ("ATOM", "HETATM", "MODEL", "ENDMDL", "REMARK",
+                        "CONECT", "HEADER", "TITLE", "COMPND", "TER",
+                        "MASTER", "END")
+_AFFINITY_IN_NAME = re.compile(r"_aff_(-?\d+(?:\.\d+)?)")
+_VINA_RESULT = re.compile(r"REMARK VINA RESULT:\s+(-?\d+(?:\.\d+)?)")
+
 
 def calculate_rmsd(pose1: List[Tuple[float, float, float]],
                    pose2: List[Tuple[float, float, float]]) -> float:
-    """Calculate RMSD between two poses (coordinate lists)."""
     if not pose1 or not pose2 or len(pose1) != len(pose2):
         return float('inf')
-
     if np is None:
-        # Fallback without numpy
-        sum_sq = sum((x1-x2)**2 + (y1-y2)**2 + (z1-z2)**2
-                     for (x1, y1, z1), (x2, y2, z2) in zip(pose1, pose2))
-        return math.sqrt(sum_sq / len(pose1))
-    else:
-        p1 = np.array(pose1)
-        p2 = np.array(pose2)
-        return float(np.sqrt(np.mean(np.sum((p1 - p2)**2, axis=1))))
+        total = sum((x1 - x2) ** 2 + (y1 - y2) ** 2 + (z1 - z2) ** 2
+                    for (x1, y1, z1), (x2, y2, z2) in zip(pose1, pose2))
+        return math.sqrt(total / len(pose1))
+    return float(np.sqrt(np.mean(np.sum(
+        (np.array(pose1) - np.array(pose2)) ** 2, axis=1))))
 
 
 def extract_coordinates_from_pdbqt(pdbqt_file: str) -> Tuple[str, List[Tuple[float, float, float]]]:
-    """Extract ligand name and coordinates from PDBQT file."""
-    coords = []
     name = os.path.basename(pdbqt_file).replace('.pdbqt', '')
-
+    coords = []
     try:
         with open(pdbqt_file, 'r') as f:
             for line in f:
-                if line.startswith('ATOM') or line.startswith('HETATM'):
+                if line.startswith(('ATOM', 'HETATM')):
                     try:
-                        x = float(line[30:38].strip())
-                        y = float(line[38:46].strip())
-                        z = float(line[46:54].strip())
-                        coords.append((x, y, z))
-                    except (ValueError, IndexError):
+                        coords.append((float(line[30:38]), float(line[38:46]),
+                                       float(line[46:54])))
+                    except ValueError:
                         pass
-    except Exception as e:
+    except (OSError, UnicodeDecodeError) as e:
         logger.debug(f"Could not extract coords from {pdbqt_file}: {e}")
-
     return name, coords
 
 
 _cluster_cache: Dict[Tuple[str, float], Dict] = {}
 
 
-def cluster_poses(poses_dir: str, rmsd_threshold: float = 2.0) -> Dict[str, List[Dict]]:
-    """Cluster poses by RMSD. Returns mapping of ligands to pose clusters.
+def _rmsd_to_rest(poses, arrays, seed, rest):
+    if arrays is None:
+        return [calculate_rmsd(poses[seed]['coords'], poses[j]['coords'])
+                for j in rest]
+    # Poses with a different atom count can't be stacked and never cluster.
+    same = [j for j in rest if arrays[j].shape == arrays[seed].shape]
+    dist = dict.fromkeys(rest, float('inf'))
+    if same:
+        diff = np.stack([arrays[j] for j in same]) - arrays[seed]
+        dist.update(zip(same, np.sqrt((diff ** 2).sum(axis=2).mean(axis=1))))
+    return [dist[j] for j in rest]
 
-    Results are cached per (poses_dir, threshold) so the same directory isn't
-    re-scanned when the report and results phases both request clustering.
-    """
-    cache_key = (poses_dir, rmsd_threshold)
-    if cache_key in _cluster_cache:
-        return _cluster_cache[cache_key]
-    clusters = defaultdict(list)
 
-    if not os.path.isdir(poses_dir):
-        return clusters
+def _greedy_clusters(poses, threshold):
+    arrays = [np.asarray(p['coords']) for p in poses] if np is not None else None
+    clusters, unassigned = [], list(range(len(poses)))
+    while unassigned:
+        seed, rest = unassigned[0], unassigned[1:]
+        near = {j for j, d in zip(rest, _rmsd_to_rest(poses, arrays, seed, rest))
+                if d <= threshold}
+        members = [seed] + [j for j in rest if j in near]
+        clusters.append({'id': len(clusters),
+                         'poses': [poses[j] for j in members]})
+        unassigned = [j for j in rest if j not in near]
+    return clusters
 
-    # Group poses by ligand
-    ligand_poses = defaultdict(list)
-    for file in os.listdir(poses_dir):
-        # match pose files like: <ligand>_pose_1_aff_-7.123.pdbqt or <ligand>_pose_1.pdbqt
-        if fnmatch.fnmatch(file, '*_pose_*.pdbqt'):
-            ligand = file.split('_pose_')[0]
-            ligand_poses[ligand].append(file)
 
-    # Cluster each ligand's poses
-    for ligand, pose_files in ligand_poses.items():
-        pose_data = []
-        for pose_file in sorted(pose_files):
-            name, coords = extract_coordinates_from_pdbqt(
-                os.path.join(poses_dir, pose_file))
-            if coords:
-                # Extract pose affinity from filename if available
-                affinity = 0.0
+def _poses_from_vina_output(path):
+    """One pose per MODEL of a Vina output file; flexible-residue blocks are not part of the ligand."""
+    poses, coords, affinity, in_flex = [], [], None, False
+    with open(path) as f:
+        for line in f:
+            if line.startswith('MODEL'):
+                coords, affinity, in_flex = [], None, False
+            elif line.startswith('BEGIN_RES'):
+                in_flex = True
+            elif line.startswith('END_RES'):
+                in_flex = False
+            elif line.startswith(('ATOM', 'HETATM')) and not in_flex:
                 try:
-                    # Format: ligand_pose_N_aff_X.XXX.pdbqt
-                    match = re.search(r'_aff_([-\d.]+)', pose_file)
-                    if match:
-                        affinity = float(match.group(1))
+                    coords.append((float(line[30:38]), float(line[38:46]), float(line[46:54])))
                 except ValueError:
                     pass
-                pose_data.append(
-                    {'file': pose_file, 'coords': coords, 'affinity': affinity})
+            elif line.startswith('REMARK VINA RESULT'):
+                match = _VINA_RESULT.match(line)
+                affinity = float(match.group(1)) if match else None
+            elif line.startswith('ENDMDL'):
+                if coords:
+                    poses.append({'file': f"{os.path.basename(path)}#{len(poses) + 1}",
+                                  'coords': coords, 'affinity': affinity})
+                coords, affinity = [], None
+    if coords:                                    # single-pose file without MODEL/ENDMDL
+        poses.append({'file': f"{os.path.basename(path)}#1", 'coords': coords,
+                      'affinity': affinity})
+    return poses
 
-        # Cluster poses
-        assigned = [False] * len(pose_data)
-        cluster_id = 0
-        for i, pose_i in enumerate(pose_data):
-            if not assigned[i]:
-                cluster = {'id': cluster_id, 'poses': [pose_i]}
-                assigned[i] = True
-                for j in range(i+1, len(pose_data)):
-                    if not assigned[j]:
-                        rmsd = calculate_rmsd(
-                            pose_i['coords'], pose_data[j]['coords'])
-                        if rmsd <= rmsd_threshold:
-                            cluster['poses'].append(pose_data[j])
-                            assigned[j] = True
-                clusters[ligand].append(cluster)
-                cluster_id += 1
 
-    _cluster_cache[cache_key] = dict(clusters)
+def cluster_poses(poses_dir: str, rmsd_threshold: float = 2.0) -> Dict[str, List[Dict]]:
+    key = (poses_dir, rmsd_threshold)
+    if key in _cluster_cache:
+        return _cluster_cache[key]
+    if not os.path.isdir(poses_dir):
+        return defaultdict(list)
+
+    files_by_ligand, vina_outputs = defaultdict(list), {}
+    for name in os.listdir(poses_dir):
+        if '_pose_' in name and name.endswith('.pdbqt'):
+            files_by_ligand[name.split('_pose_')[0]].append(name)
+        elif name.endswith('_out.pdbqt'):
+            vina_outputs[name[:-len('_out.pdbqt')]] = name
+
+    # Files are tiny and float parsing is GIL-bound, so a thread or process
+    # pool would cost more than the sequential read it replaces.
+    clusters = {}
+    for ligand, files in files_by_ligand.items():
+        poses = []
+        for name in sorted(files):
+            coords = extract_coordinates_from_pdbqt(os.path.join(poses_dir, name))[1]
+            match = _AFFINITY_IN_NAME.search(name)
+            if coords:
+                poses.append({'file': name, 'coords': coords,
+                              'affinity': float(match.group(1)) if match else None})
+        if poses:
+            clusters[ligand] = _greedy_clusters(poses, rmsd_threshold)
+    # The pipeline writes one multi-model <name>_out.pdbqt per ligand and no per-pose
+    # files, so that is what gets clustered unless per-pose files were supplied.
+    for ligand, name in vina_outputs.items():
+        if ligand in files_by_ligand:
+            continue
+        poses = _poses_from_vina_output(os.path.join(poses_dir, name))
+        if poses:
+            clusters[ligand] = _greedy_clusters(poses, rmsd_threshold)
+    _cluster_cache[key] = clusters
     return dict(clusters)
 
 
-NGL_CDN_URL = "https://cdn.jsdelivr.net/npm/ngl@2.4.0/dist/ngl.min.js"
-
-# PDB lines that are safe/meaningful to NGL (PDBQT adds ROOT/BRANCH
-# bookkeeping that NGL's PDB parser does not understand).
-_PDBQT_STRIP_PREFIXES = ("ROOT", "ENDROOT", "BRANCH", "ENDBRANCH", "TORSDOF")
-_PDBQT_KEEP_PREFIXES = ("ATOM", "HETATM", "MODEL", "ENDMDL", "REMARK",
-                        "CONECT", "HEADER", "TITLE", "COMPND", "TER",
-                        "MASTER", "END")
-
-
 def _pdbqt_to_pdb_string(pdbqt_path: str) -> Optional[str]:
-    """Convert a (possibly multi-model) PDBQT ligand/receptor to plain PDB text.
-
-    NGL does not parse PDBQT directly, so we emit a faithful PDB by dropping
-    the ROOT/BRANCH/TORSDOF bookkeeping records. The text is returned so it can
-    be inlined directly into the report (no external ``viewer/`` files needed).
-    Returns None when nothing useful could be extracted.
-    """
+    lines = []
     try:
-        lines = []
-        written = False
         with open(pdbqt_path) as src:
             for line in src:
                 s = line.strip()
-                if s.startswith(_PDBQT_STRIP_PREFIXES):
-                    continue
-                if s.startswith(_PDBQT_KEEP_PREFIXES):
+                if s.startswith(_PDBQT_KEEP_PREFIXES) and not s.startswith(_PDBQT_STRIP_PREFIXES):
                     lines.append(line)
-                    written = True
-        if not written:
-            return None
-        return "".join(lines)
-    except Exception as e:
+    except (OSError, UnicodeDecodeError) as e:
         logger.warning(f"[!] Could not convert {pdbqt_path} for viewer: {e}")
         return None
+    return "".join(lines) or None
 
 
 def _fetch_ngljs() -> Optional[bytes]:
-    """Return the NGL viewer library bytes for inlining into the report.
-
-    Resolution order (offline-first):
-      1. ``/ngl`` — the directory the Docker image populates from the pnpm
-         ``tools/ngl`` package during build (contains NGL's dist bundle,
-         e.g. ``ngl.umd.js``). This is the preferred, always-available copy.
-      2. The repo checkout's pnpm install at
-         ``tools/ngl/node_modules/ngl/dist`` — so local (non-Docker) runs
-         work offline too, with no re-download.
-      3. A download from the CDN, only if no local copy exists.
-
-    Returns None only when none are available; the caller then omits the
-    viewer and shows a clear notice instead.
-    """
-    # Three levels up: vspipeline/report.py -> autodocker/ -> repo root
     repo_root = os.path.dirname(os.path.dirname(
         os.path.dirname(os.path.abspath(__file__))))
-    candidates = [
-        # Prefer the standalone bundle (ngl.js) which inlines three.js etc.
-        # and defines a global NGL. ngl.umd.js needs external peer globals
-        # and must NOT be inlined on its own.
-        "/ngl/ngl.js",
-        "/ngl/ngl.min.js",
-        "/ngl/ngl.umd.js",
-        os.path.join(repo_root, "tools", "ngl", "node_modules", "ngl",
-                     "dist", "ngl.js"),
-        os.path.join(repo_root, "tools", "ngl", "node_modules", "ngl",
-                     "dist", "ngl.min.js"),
-        os.path.join(repo_root, "tools", "ngl", "node_modules", "ngl",
-                     "dist", "ngl.umd.js"),
-    ]
-    for path in candidates:
-        if os.path.exists(path) and os.path.getsize(path) > 0:
+    local_dist = os.path.join(repo_root, "tools", "ngl", "node_modules", "ngl", "dist")
+    # ngl.js is the standalone bundle (defines a global NGL); ngl.umd.js needs
+    # external peer globals, so it is only a last resort within each directory.
+    for directory in ("/ngl", local_dist):
+        for name in ("ngl.js", "ngl.min.js", "ngl.umd.js"):
+            path = os.path.join(directory, name)
+            if not os.path.exists(path):
+                continue
             try:
                 with open(path, "rb") as f:
                     data = f.read()
-                if data:
-                    logger.info(f"[✔] Using local NGL viewer ({path}, "
-                                f"{len(data) // 1024} KB) — no network needed")
-                    return data
             except OSError as e:
                 logger.debug(f"Could not read NGL from {path}: {e}")
+                continue
+            if data:
+                logger.info(f"[✔] Using local NGL viewer ({path}, "
+                            f"{len(data) // 1024} KB) — no network needed")
+                return data
 
     for attempt in (1, 2):
         try:
@@ -254,94 +233,320 @@ def _stat_card(value, label, cls=""):
             f'</div><div class="stat-label">{label}</div></div>')
 
 
+def _svg_open(width, height, label):
+    return (f'<svg class="chart-svg" viewBox="0 0 {width} {height}" role="img" '
+            f'aria-label="{label}" xmlns="http://www.w3.org/2000/svg">')
+
+
+def _svg_axes(left, bottom, width, height, margin):
+    base = height - bottom
+    return [f'<line x1="{left}" y1="{base}" x2="{width - margin}" y2="{base}" stroke="currentColor"/>',
+            f'<line x1="{left}" y1="{margin}" x2="{left}" y2="{base}" stroke="currentColor"/>']
+
+
 def _svg_histogram(values, bins=12, width=720, height=240):
-    """Interactive SVG histogram of affinity values (kcal/mol)."""
     if not values:
         return '<p class="muted">No valid affinities to chart.</p>'
-    mn, mx = min(values), max(values)
-    if mn == mx:
-        mn -= 0.5
-        mx += 0.5
-    bw = (mx - mn) / bins
+    low, high = min(values), max(values)
+    if low == high:
+        low, high = low - 0.5, high + 0.5
+    step = (high - low) / bins
     counts = [0] * bins
     for v in values:
-        i = min(int((v - mn) / bw), bins - 1)
-        counts[i] += 1
-    cmax = max(counts) or 1
-    pad_l, pad_b = 42, 28
-    plot_w = width - pad_l - 12
-    plot_h = height - pad_b - 12
-    bw_px = plot_w / bins
-    parts = [('<svg class="chart-svg" viewBox="0 0 %d %d" role="img" '
-             'aria-label="Affinity histogram" '
-             'xmlns="http://www.w3.org/2000/svg">' % (width, height))]
-    parts.append('<line x1="%d" y1="%d" x2="%d" y2="%d" stroke="currentColor"/>'
-                 % (pad_l, height - pad_b, width - 12, height - pad_b))
-    parts.append('<line x1="%d" y1="12" x2="%d" y2="%d" stroke="currentColor"/>'
-                 % (pad_l, pad_l, height - pad_b))
-    for i, c in enumerate(counts):
-        x = pad_l + i * bw_px
-        h = (c / cmax) * plot_h
-        y = height - pad_b - h
-        lo = mn + i * bw
-        hi = lo + bw
+        counts[min(int((v - low) / step), bins - 1)] += 1
+    peak = max(counts) or 1
+    left, bottom, margin = 42, 28, 12
+    plot_w, plot_h = width - left - margin, height - bottom - margin
+    bar_w = plot_w / bins
+    parts = [_svg_open(width, height, "Affinity histogram"),
+             *_svg_axes(left, bottom, width, height, margin)]
+    for i, count in enumerate(counts):
+        bar_h = count / peak * plot_h
+        bin_low = low + i * step
         parts.append(
-            '<rect class="chart-bar" x="%.1f" y="%.1f" width="%.1f" '
-            'height="%.1f" data-tip="Affinity %.1f to %.1f kcal/mol: %d ligand(s)" '
-            'fill="var(--accent)" rx="1"></rect>'
-            % (x, y, bw_px - 1, h, lo, hi, c))
+            f'<rect class="chart-bar" x="{left + i * bar_w:.1f}" '
+            f'y="{height - bottom - bar_h:.1f}" width="{bar_w - 1:.1f}" '
+            f'height="{bar_h:.1f}" data-tip="Affinity {bin_low:.1f} to '
+            f'{bin_low + step:.1f} kcal/mol: {count} ligand(s)" '
+            f'fill="var(--accent)" rx="1"></rect>')
     for frac in (0.0, 0.5, 1.0):
-        ax = pad_l + frac * plot_w
-        av = mn + frac * (mx - mn)
-        parts.append('<text class="chart-label" x="%.1f" y="%d" text-anchor="middle">%.1f</text>'
-                     % (ax, height - pad_b + 16, av))
-    parts.append('</svg>')
-    return "".join(parts)
-
-
-def _scatter_chart(data, width=720, height=260):
-    """data: list of {name, mw, aff}. Returns a clickable SVG scatter plot."""
-    if not data:
-        return '<p class="muted">No ligand properties to chart.</p>'
-    mws = [d["mw"] for d in data]
-    affs = [d["aff"] for d in data]
-    mw_min, mw_max = min(mws), max(mws)
-    aff_min, aff_max = min(affs), max(affs)
-    if mw_min == mw_max:
-        mw_min -= 1.0
-        mw_max += 1.0
-    if aff_min == aff_max:
-        aff_min -= 0.5
-        aff_max += 0.5
-    pad_l, pad_b = 52, 34
-    plot_w = width - pad_l - 16
-    plot_h = height - pad_b - 16
-    parts = [('<svg class="chart-svg" viewBox="0 0 %d %d" role="img" '
-             'aria-label="Molecular weight versus affinity" '
-             'xmlns="http://www.w3.org/2000/svg">' % (width, height))]
-    parts.append('<line x1="%d" y1="%d" x2="%d" y2="%d" stroke="currentColor"/>'
-                 % (pad_l, height - pad_b, width - 16, height - pad_b))
-    parts.append('<line x1="%d" y1="16" x2="%d" y2="%d" stroke="currentColor"/>'
-                 % (pad_l, pad_l, height - pad_b))
-    parts.append('<text class="chart-label" x="%d" y="%d" text-anchor="middle">MW (Da)</text>'
-                 % (width // 2, height - 4))
-    parts.append('<text class="chart-label" x="14" y="%d" transform="rotate(-90 14 %d)" text-anchor="middle">Affinity</text>'
-                 % (height // 2, height // 2))
-    for d in data:
-        cx = pad_l + (d["mw"] - mw_min) / (mw_max - mw_min) * plot_w
-        cy = height - pad_b - (d["aff"] - aff_min) / (aff_max - aff_min) * plot_h
-        tip = "%s — MW %.1f Da, %.2f kcal/mol" % (d["name"], d["mw"], d["aff"])
         parts.append(
-            '<circle class="scatter-pt" cx="%.1f" cy="%.1f" r="5" '
-            'data-name="%s" data-tip="%s" fill="var(--accent)" '
-            'style="cursor:pointer"></circle>'
-            % (cx, cy, html.escape(str(d["name"])), html.escape(tip)))
+            f'<text class="chart-label" x="{left + frac * plot_w:.1f}" '
+            f'y="{height - bottom + 16}" text-anchor="middle">'
+            f'{low + frac * (high - low):.1f}</text>')
     parts.append('</svg>')
     return "".join(parts)
 
 
-def _REPORT_CSS(has_viewer: bool = False) -> str:
-    base = """
+def _scatter_chart(points, width=720, height=260):
+    """points: (name, mw, affinity) tuples."""
+    if not points:
+        return '<p class="muted">No ligand properties to chart.</p>'
+    mws = [p[1] for p in points]
+    affs = [p[2] for p in points]
+    mw_low, mw_high = min(mws), max(mws)
+    aff_low, aff_high = min(affs), max(affs)
+    if mw_low == mw_high:
+        mw_low, mw_high = mw_low - 1.0, mw_high + 1.0
+    if aff_low == aff_high:
+        aff_low, aff_high = aff_low - 0.5, aff_high + 0.5
+    left, bottom, margin = 52, 34, 16
+    plot_w, plot_h = width - left - margin, height - bottom - margin
+    parts = [_svg_open(width, height, "Molecular weight versus affinity"),
+             *_svg_axes(left, bottom, width, height, margin),
+             f'<text class="chart-label" x="{width // 2}" y="{height - 4}" '
+             f'text-anchor="middle">MW (Da)</text>',
+             f'<text class="chart-label" x="14" y="{height // 2}" '
+             f'transform="rotate(-90 14 {height // 2})" '
+             f'text-anchor="middle">Affinity</text>']
+    for name, mw, aff in points:
+        x = left + (mw - mw_low) / (mw_high - mw_low) * plot_w
+        y = height - bottom - (aff - aff_low) / (aff_high - aff_low) * plot_h
+        tip = f"{name} — MW {mw:.1f} Da, {aff:.2f} kcal/mol"
+        parts.append(
+            f'<circle class="scatter-pt" cx="{x:.1f}" cy="{y:.1f}" r="5" '
+            f'data-name="{_esc(name)}" data-tip="{_esc(tip)}" '
+            f'fill="var(--accent)" style="cursor:pointer"></circle>')
+    parts.append('</svg>')
+    return "".join(parts)
+
+
+def _esc(value) -> str:
+    return html.escape(str(value))
+
+
+def _cell(row, column) -> str:
+    # DictReader yields None (not "") for columns a short row lacks.
+    return (row.get(column) or '').strip()
+
+
+def _field(row, column, default):
+    value = row.get(column)
+    return default if value is None else value
+
+
+def _float(text) -> Optional[float]:
+    try:
+        return float(text)
+    except ValueError:
+        return None
+
+
+def _affinity(row) -> Optional[float]:
+    value = _float(_cell(row, 'Binding_Affinity'))
+    return value if value is not None and math.isfinite(value) else None
+
+
+def _viewer_hits(top, poses_dir):
+    hits = []
+    for lig, affinity in top:
+        name = str(lig.get('Ligand', lig) if isinstance(lig, dict) else lig)
+        # Docked output is <name>_out.pdbqt (multi-model); the first model is the best pose.
+        candidates = (sorted(glob.glob(os.path.join(poses_dir, f"{name}_out.pdbqt")))
+                      or sorted(glob.glob(os.path.join(poses_dir, f"{name}_pose_*.pdbqt"))))
+        pose = _pdbqt_to_pdb_string(candidates[0]) if candidates else None
+        if pose:
+            hits.append({"name": name, "affinity": affinity, "pose": pose})
+    return hits
+
+
+def _build_viewer_section(ranked_ligands: List[Tuple], poses_dir: str,
+                          receptor_pdbqt: Optional[str] = None,
+                          output_file=None, grid_box=None) -> str:
+    top = ranked_ligands[:TOP_HITS]
+    if not top:
+        return ""
+    # Resolved through runner so test monkeypatches are honored.
+    ngl_js = runner._fetch_ngljs()
+    if ngl_js is None:
+        return _NGL_MISSING
+
+    hits = _viewer_hits(top, poses_dir) if os.path.isdir(poses_dir) else []
+    if not hits:
+        return _NO_POSES
+
+    receptor_text = None
+    if receptor_pdbqt and os.path.exists(receptor_pdbqt):
+        receptor_text = _pdbqt_to_pdb_string(receptor_pdbqt)
+
+    blob = json.dumps({"receptor": receptor_text or "", "hits": hits,
+                       "gridBox": grid_box})
+    # Names come from user libraries: nothing in the blob may close the
+    # <script> element or open an HTML comment / nested script inside it.
+    blob = re.sub(r"<(?=/|!--|script)", r"<\\", blob, flags=re.I)
+    values = {"NGL": ngl_js.decode("utf-8", errors="replace"), "DATA": blob,
+              "BOX": "checked" if grid_box else ""}
+    return re.sub(r"__(NGL|DATA|BOX)__", lambda m: values[m.group(1)], _VIEWER_HTML)
+
+
+def _agreement_section(scorer_agreement: Optional[Dict]) -> str:
+    if not scorer_agreement or scorer_agreement.get("rho") is None:
+        return ""
+    rho = float(scorer_agreement["rho"])
+    magnitude = abs(rho)
+    strength = ("strong" if magnitude >= 0.7 else "moderate" if magnitude >= 0.4
+                else "weak" if magnitude >= 0.2 else "negligible")
+    direction = ("concordant" if rho > 0 else
+                 "discordant" if rho < 0 else "uncorrelated")
+    # Runs from runner.py say how the two scores were made; callers that pass
+    # only rho and n keep the original text.
+    if "mode" in scorer_agreement:
+        label, caveat = agreement_basis(scorer_agreement["mode"], scorer_agreement["scoring"])
+        title, lead, closing = _esc(label), "The two scorers are", _esc(caveat)
+    else:
+        title, lead = "Vina vs SMINA", "The two scoring functions are"
+        closing = ("This &rho; is the\n                statistically grounded agreement "
+                   "metric and may be reported as\n                such.")
+    return _AGREEMENT.format(
+        rho_card=_stat_card(f"{rho:.3f}", "Spearman &rho;"),
+        n_card=_stat_card(int(scorer_agreement.get("n", 0)), "Paired ligands (n)"),
+        strength=strength, direction=direction, magnitude=magnitude,
+        title=title, lead=lead, closing=closing)
+
+
+def _top_row(rank, lig, affinity):
+    css_class, label = _confidence(affinity)
+    return _TOP_ROW.format(
+        rank=rank, name=_esc(_field(lig, 'Ligand', 'Unknown')), cls=css_class,
+        affinity=affinity, modes=_esc(_field(lig, 'Binding_Modes', '0')),
+        label=label)
+
+
+def _result_row(lig, affinity, top_names):
+    name = _field(lig, 'Ligand', 'Unknown')
+    return _RESULT_ROW.format(
+        row_cls="top-row" if name in top_names else "", name=_esc(name),
+        cls=_confidence(affinity)[0] if affinity is not None else "bad",
+        raw=_esc(_cell(lig, 'Binding_Affinity')),
+        modes=_esc(_field(lig, 'Binding_Modes', '-')),
+        sim=_esc(_field(lig, 'SimScore', '-')), mw=_esc(_field(lig, 'MW', '-')),
+        logp=_esc(_field(lig, 'LogP', '-')), status=_esc(_field(lig, 'Status', '-')))
+
+
+def _clusters_html(clusters: Dict[str, List[Dict]]) -> str:
+    if not clusters:
+        return "<p class='muted'><em>No docked structures available for clustering.</em></p>\n"
+    parts = []
+    for ligand, ligand_clusters in clusters.items():
+        parts.append(f"<h3>{_esc(ligand)}</h3>\n<ul>\n")
+        for cluster in ligand_clusters:
+            # `is not None`: 0.0 is a real affinity, absence is None.
+            affs = [p['affinity'] for p in cluster['poses'] if p['affinity'] is not None]
+            span = f" (Affinity: {min(affs):.2f} to {max(affs):.2f})" if affs else ""
+            parts.append(f"  <li>Cluster {cluster['id']}: {len(cluster['poses'])} poses{span}</li>\n")
+        parts.append("</ul>\n")
+    return "".join(parts)
+
+
+def _grid_box(grid_file) -> Optional[Dict]:
+    if not grid_file or not os.path.exists(grid_file):
+        return None
+    try:
+        config = runner._parse_grid_config(grid_file)
+    except Exception as e:
+        logger.debug(f"Could not parse grid config for viewer: {e}")
+        return None
+    if config and config.get('center') and config.get('size'):
+        return {"center": list(config['center']), "size": list(config['size'])}
+    return None
+
+
+def generate_html_report(results_csv: str, poses_dir: str, output_file: str,
+                         receptor_pdbqt: Optional[str] = None,
+                         meta: Optional[Dict] = None,
+                         grid_file: Optional[str] = None,
+                         scorer_agreement: Optional[Dict] = None,
+                         rmsd_threshold: float = 2.0) -> None:
+    logger.info("[*] Generating HTML report...")
+    try:
+        with open(results_csv, 'r') as f:
+            ligands = list(csv.DictReader(f))
+    except (OSError, UnicodeDecodeError, csv.Error) as e:
+        logger.warning(f"Could not parse results CSV: {e}")
+        return
+    if not ligands:
+        logger.warning("No results to report")
+        return
+
+    rows = [(lig, _affinity(lig)) for lig in ligands]
+    # Non-binding (>= 0) ligands docked fine but stay out of every
+    # binder-only figure: ranking, histogram, scatter, averages.
+    binders = [(lig, aff) for lig, aff in rows if aff is not None and aff < 0]
+    affinities = [aff for _, aff in binders]
+    docked = sum(aff is not None for _, aff in rows)
+    ranked = sorted(binders, key=lambda item: item[1])
+    top_names = {_field(lig, 'Ligand', 'Unknown') for lig, _ in ranked[:TOP_HITS]}
+
+    points = []
+    for lig, aff in binders:
+        mw = _float(_cell(lig, 'MW'))
+        if mw is not None and mw > 0:
+            points.append((_field(lig, 'Ligand', '?'), mw, aff))
+
+    cards = [
+        _stat_card(len(ligands), "Ligands Screened"),
+        _stat_card(f"{min(affinities):.2f}" if affinities else "—", "Best Binder (kcal/mol)"),
+        _stat_card(f"{statistics.mean(affinities):.2f}" if affinities else "—",
+                   "Average Affinity (binders)"),
+        _stat_card(f"{sum(a < -6.0 for a in affinities)}/{len(affinities)}",
+                   "Strong Binders (&lt; -6.0)"),
+        _stat_card(f"{docked / len(ligands) * 100:.1f}%", "Success Rate (docked)"),
+        _stat_card(docked, "Docked (incl. non-binding)"),
+        _stat_card(docked - len(binders), "Non-binding (&ge; 0)"),
+        _stat_card(len(ligands) - docked, "Failed / Unparseable"),
+    ]
+    meta_items = "".join(
+        f'<div class="meta-item"><span class="meta-label">{_esc(k)}</span>'
+        f'<span class="meta-value">{_esc(v)}</span></div>'
+        for k, v in (meta or {}).items())
+    clusters = cluster_poses(poses_dir, rmsd_threshold) if os.path.isdir(poses_dir) else {}
+
+    document = _PAGE.format(
+        css=_CSS, theme_js=_THEME_JS, table_js=_TABLE_JS, chart_js=_CHART_JS,
+        generated=datetime.now().strftime('%Y-%m-%d %H:%M:%S'),
+        version=getattr(runner, "__version__", "2.0"),
+        meta_items=meta_items or '<p class="muted">No run metadata supplied.</p>',
+        stat_cards="\n                    ".join(cards),
+        agreement_section=_agreement_section(scorer_agreement),
+        top_rows="".join(_top_row(i, lig, aff)
+                         for i, (lig, aff) in enumerate(ranked[:TOP_HITS], 1)),
+        viewer=_build_viewer_section(ranked, poses_dir, receptor_pdbqt,
+                                     output_file, _grid_box(grid_file)),
+        histogram=_svg_histogram(affinities), scatter=_scatter_chart(points),
+        all_rows="".join(_result_row(lig, aff, top_names) for lig, aff in rows),
+        rmsd_threshold=rmsd_threshold, clusters=_clusters_html(clusters))
+
+    try:
+        with open(output_file, 'w', encoding='utf-8') as f:
+            f.write(document)
+        logger.info(f"[✔] HTML report generated: {output_file}")
+    except (OSError, UnicodeEncodeError) as e:
+        logger.warning(f"Could not write HTML report: {e}")
+
+
+# Static HTML, CSS and JS below are emitted verbatim; they sit at the bottom
+# so the logic above reads first.
+_TOP_ROW = """
+            <tr class="top-row">
+                <td>{rank}</td>
+                <td><strong>{name}</strong></td>
+                <td class="{cls}"><strong>{affinity:.2f}</strong></td>
+                <td>{modes}</td>
+                <td class="{cls}">{label}</td>
+            </tr>"""
+
+_RESULT_ROW = """
+            <tr class="{row_cls}">
+                <td>{name}</td>
+                <td class="{cls}">{raw}</td>
+                <td>{modes}</td>
+                <td>{sim}</td>
+                <td>{mw}</td>
+                <td>{logp}</td>
+                <td>{status}</td>
+            </tr>"""
+
+_CSS = """
 :root { --bg:#f5f7fa; --card:#fff; --text:#1f2d3d; --muted:#7f8c8d;
   --head-bg:#2c3e50; --head-fg:#fff; --th-bg:#34495e; --th-fg:#fff;
   --row-alt:#f4f6f8; --border:#dfe6e9; --accent:#27ae60; --code-bg:#ecf0f1; }
@@ -402,8 +607,6 @@ tr.top-row td:first-child::before { content:"\\2605 "; color:#f39c12; }
   .section { box-shadow:none; break-inside:avoid-page; }
   a[href^="data:"]::after { content:" (ranking.csv embedded)"; } }
 """
-    return base
-
 
 _THEME_JS = """
 (function(){ var t=document.getElementById('theme-toggle');
@@ -448,32 +651,7 @@ _CHART_JS = """
 })();
 """
 
-
-def _build_viewer_section(ranked_ligands: List[Tuple], poses_dir: str,
-                          receptor_pdbqt: Optional[str] = None,
-                          output_file=None, grid_box=None) -> str:
-    """Create the interactive NGL 3D viewer HTML section.
-
-    Everything needed for the viewer (the NGL library and the receptor/pose
-    PDB texts) is inlined directly into the report HTML. The result is a
-    single self-contained file that opens from ``file://`` with a double-click
-    — no ``python3 -m http.server`` and no ``viewer/`` directory required.
-
-    When the NGL library cannot be bundled (no network at report time) the
-    viewer is omitted entirely and replaced with a clear notice. A solid
-    message is preferred over a half-working report that silently needs
-    internet. An empty string is returned when there are no viewable hits.
-    """
-    top = ranked_ligands[:10]
-    if not top:
-        return ""
-
-    # 1) Bundled NGL library (inline <script>). If we cannot bundle it,
-    #    drop the viewer with a clear notice — no CDN fallback ambiguity.
-    # Resolve via runner so test monkeypatches are honored.
-    ngl_js = runner._fetch_ngljs()
-    if ngl_js is None:
-        return """
+_NGL_MISSING = """
     <div class="section">
         <h2>🖥️ 3D Structure Viewer</h2>
         <p style="color:#e67e22;">
@@ -485,37 +663,7 @@ def _build_viewer_section(ranked_ligands: List[Tuple], poses_dir: str,
     </div>
 """
 
-    # 2) Receptor PDB text (inlined, not written to disk).
-    receptor_text = None
-    if receptor_pdbqt and os.path.exists(receptor_pdbqt):
-        receptor_text = _pdbqt_to_pdb_string(receptor_pdbqt)
-
-    # 3) Best pose PDB text per top hit (inlined).
-    hits = []
-    for lig, affinity in top:
-        name = str(lig.get('Ligand', lig) if isinstance(lig, dict) else lig)
-        if not os.path.isdir(poses_dir):
-            break
-        # Docked output is <name>_out.pdbqt (multi-model). Prefer the
-        # first model as the representative (best) pose.
-        candidates = sorted(glob.glob(os.path.join(
-            poses_dir, f"{name}_out.pdbqt")))
-        if not candidates:
-            candidates = sorted(glob.glob(os.path.join(
-                poses_dir, f"{name}_pose_*.pdbqt")))
-        if not candidates:
-            continue
-        pose_text = _pdbqt_to_pdb_string(candidates[0])
-        if not pose_text:
-            continue
-        hits.append({
-            "name": name,
-            "affinity": affinity,
-            "pose": pose_text,
-        })
-
-    if not hits:
-        return """
+_NO_POSES = """
     <div class="section">
         <h2>🖥️ 3D Structure Viewer</h2>
         <p style="color:#e67e22;">
@@ -524,17 +672,7 @@ def _build_viewer_section(ranked_ligands: List[Tuple], poses_dir: str,
     </div>
 """
 
-    # Inline all data as one JSON blob; escape closing-script tags so the
-    # PDB text cannot break out of the <script> context.
-    data = {
-        "receptor": receptor_text or "",
-        "hits": hits,
-        "gridBox": grid_box,
-    }
-    data_json = json.dumps(data).replace("</", "<\\/")
-    ngl_script = ngl_js.decode("utf-8", errors="replace")
-
-    section = f"""
+_VIEWER_HTML = """
     <div class="section" id="viewer">
         <h2>🖥️ 3D Structure Viewer</h2>
         <p class="viewer-help">Receptor (cartoon) with the best docked pose of each top hit, plus the docking grid box when available. Fully self-contained — opens by double-clicking, no server needed. Click a point in the scatter plot to jump to that ligand.</p>
@@ -547,7 +685,7 @@ def _build_viewer_section(ranked_ligands: List[Tuple], poses_dir: str,
             <button type="button" onclick="vsSnapshot()">📷 Snapshot</button>
             <label><input type="checkbox" id="vs-receptor" checked onchange="vsToggle('receptor')"> Receptor</label>
             <label><input type="checkbox" id="vs-ligand" checked onchange="vsToggle('ligand')"> Ligand</label>
-            <label><input type="checkbox" id="vs-box" {'checked' if grid_box else ''} onchange="vsToggle('box')"> Grid box</label>
+            <label><input type="checkbox" id="vs-box" __BOX__ onchange="vsToggle('box')"> Grid box</label>
             <label><input type="checkbox" id="vs-labels" onchange="vsToggle('labels')"> Labels</label>
             <select id="vs-style" onchange="vsStyle()">
                 <option value="ball+stick">Ball &amp; Stick</option>
@@ -565,286 +703,134 @@ def _build_viewer_section(ranked_ligands: List[Tuple], poses_dir: str,
         <pre id="viewer-error"></pre>
     </div>
 
-    <script>{ngl_script}</script>
+    <script>__NGL__</script>
     <script>
-    (function () {{
-        var data = {data_json};
+    (function () {
+        var data = __DATA__;
         var receptorText = data.receptor || "";
         var hits = data.hits || [];
         var gridBox = data.gridBox || null;
         var stage = null;
-        var components = {{ receptor: null, ligand: null, box: null }};
+        var components = { receptor: null, ligand: null, box: null };
         var currentStyle = "ball+stick";
 
-        function vsShowHit() {{
+        function vsShowHit() {
             var sel = document.getElementById("viewer-select");
             var name = sel.value;
             var msg = document.getElementById("viewer-message");
             var selected = null;
-            for (var i = 0; i < hits.length; i++) {{ if (hits[i].name === name) selected = hits[i]; }}
+            for (var i = 0; i < hits.length; i++) { if (hits[i].name === name) selected = hits[i]; }
             if (!selected) return;
-            if (typeof NGL === "undefined") {{ msg.textContent = "NGL viewer failed to load."; return; }}
-            if (stage) {{ stage.dispose(); stage = null; components = {{ receptor:null, ligand:null, box:null }}; }}
+            if (typeof NGL === "undefined") { msg.textContent = "NGL viewer failed to load."; return; }
+            if (stage) { stage.dispose(); stage = null; components = { receptor:null, ligand:null, box:null }; }
             var holder = document.getElementById("viewer-container");
-            stage = new NGL.Stage("viewer-container", {{ backgroundColor: "#0b1622" }});
+            stage = new NGL.Stage("viewer-container", { backgroundColor: "#0b1622" });
             msg.textContent = "Loading " + name + "…";
             var jobs = [];
-            if (receptorText) {{
-                jobs.push(stage.loadFile(new Blob([receptorText], {{ type: "text/plain" }}), {{ ext: "pdb" }}).then(function (o) {{
+            if (receptorText) {
+                jobs.push(stage.loadFile(new Blob([receptorText], { type: "text/plain" }), { ext: "pdb" }).then(function (o) {
                     components.receptor = o;
-                    o.addRepresentation("cartoon", {{ colorScheme: "chainid", name: "receptor" }});
-                }}));
-            }}
-            jobs.push(stage.loadFile(new Blob([selected.pose], {{ type: "text/plain" }}), {{ ext: "pdb" }}).then(function (o) {{
+                    o.addRepresentation("cartoon", { colorScheme: "chainid", name: "receptor" });
+                }));
+            }
+            jobs.push(stage.loadFile(new Blob([selected.pose], { type: "text/plain" }), { ext: "pdb" }).then(function (o) {
                 components.ligand = o;
-                o.addRepresentation(currentStyle, {{ colorScheme: "element", aspectRatio: 2.2, multipleBond: "symmetric", name: "ligand" }});
-            }}));
-            if (gridBox && gridBox.center && gridBox.size && document.getElementById("vs-box").checked) {{
-                try {{
+                o.addRepresentation(currentStyle, { colorScheme: "element", aspectRatio: 2.2, multipleBond: "symmetric", name: "ligand" });
+            }));
+            if (gridBox && gridBox.center && gridBox.size && document.getElementById("vs-box").checked) {
+                try {
                     var c = gridBox.center, s = gridBox.size, hx=s[0]/2, hy=s[1]/2, hz=s[2]/2;
                     var shape = new NGL.Shape("Grid Box");
                     shape.addBox([c[0]-hx,c[1]-hy,c[2]-hz], [c[0]+hx,c[1]+hy,c[2]+hz], [0.18,0.8,0.44]);
                     components.box = stage.addComponentFromObject(shape);
-                }} catch (e) {{ /* box is optional */ }}
-            }}
-            Promise.all(jobs).then(function () {{
+                } catch (e) { /* box is optional */ }
+            }
+            Promise.all(jobs).then(function () {
                 stage.autoView();
                 msg.textContent = "";
-                requestAnimationFrame(function () {{ if (stage && stage.viewer) stage.viewer.requestResize(); }});
-            }}).catch(function (err) {{
+                requestAnimationFrame(function () { if (stage && stage.viewer) stage.viewer.requestResize(); });
+            }).catch(function (err) {
                 msg.textContent = "Viewer error: " + err.message;
                 document.getElementById("viewer-log").style.display = "";
                 document.getElementById("viewer-error").textContent = err.stack || String(err);
-            }});
-        }}
+            });
+        }
 
         window.vsShowHit = vsShowHit;
-        window.vsSpin = function () {{ if (stage) stage.toggleSpin(); }};
-        window.vsReset = function () {{ if (stage) stage.autoView(); }};
-        window.vsSnapshot = function () {{
+        window.vsSpin = function () { if (stage) stage.toggleSpin(); };
+        window.vsReset = function () { if (stage) stage.autoView(); };
+        window.vsSnapshot = function () {
             if (!stage) return;
-            stage.viewer.render(function () {{
+            stage.viewer.render(function () {
                 var a = document.createElement("a");
                 a.href = stage.viewer.canvas.toDataURL("image/png");
                 a.download = "docking_view.png"; a.click();
-            }});
-        }};
-        window.vsToggle = function (which) {{
+            });
+        };
+        window.vsToggle = function (which) {
             if (!stage) return;
             var show = document.getElementById("vs-" + which).checked;
-            if (which === "labels") {{
-                if (components.ligand) {{ show ? components.ligand.addRepresentation("label", {{ labelType:"atomname", name:"lbl" }}) : components.ligand.removeRepresentation("lbl"); }}
+            if (which === "labels") {
+                if (components.ligand) { show ? components.ligand.addRepresentation("label", { labelType:"atomname", name:"lbl" }) : components.ligand.removeRepresentation("lbl"); }
                 return;
-            }}
+            }
             if (which === "receptor" && components.receptor) components.receptor.setVisibility(show);
             if (which === "ligand" && components.ligand) components.ligand.setVisibility(show);
             if (which === "box" && components.box) components.box.setVisibility(show);
-        }};
-        window.vsStyle = function () {{
+        };
+        window.vsStyle = function () {
             currentStyle = document.getElementById("vs-style").value;
-            if (components.ligand) {{
+            if (components.ligand) {
                 components.ligand.removeRepresentation("ligand");
-                components.ligand.addRepresentation(currentStyle, {{ colorScheme:"element", aspectRatio:2.2, multipleBond:"symmetric", name:"ligand" }});
-            }}
-        }};
-        window.vsOverlayAll = function () {{
+                components.ligand.addRepresentation(currentStyle, { colorScheme:"element", aspectRatio:2.2, multipleBond:"symmetric", name:"ligand" });
+            }
+        };
+        window.vsOverlayAll = function () {
             if (!stage || !hits.length) return;
-            for (var i = 0; i < hits.length; i++) {{
-                (function (h) {{
-                    stage.loadFile(new Blob([h.pose], {{ type: "text/plain" }}), {{ ext: "pdb" }}).then(function (o) {{
-                        o.addRepresentation(currentStyle, {{ colorScheme: "chainname", aspectRatio: 2.2, name: "ov" + i }});
-                    }});
-                }})(hits[i]);
-            }}
+            for (var i = 0; i < hits.length; i++) {
+                (function (h) {
+                    stage.loadFile(new Blob([h.pose], { type: "text/plain" }), { ext: "pdb" }).then(function (o) {
+                        o.addRepresentation(currentStyle, { colorScheme: "chainname", aspectRatio: 2.2, name: "ov" + i });
+                    });
+                })(hits[i]);
+            }
             stage.autoView();
-        }};
-        window.selectHit = function (name) {{
+        };
+        window.selectHit = function (name) {
             var sel = document.getElementById("viewer-select");
             if (!sel) return;
-            for (var i = 0; i < sel.options.length; i++) {{ if (sel.options[i].value === name) {{ sel.selectedIndex = i; break; }} }}
+            for (var i = 0; i < sel.options.length; i++) { if (sel.options[i].value === name) { sel.selectedIndex = i; break; } }
             vsShowHit();
-            document.getElementById("viewer-container").scrollIntoView({{ behavior: "smooth", block: "center" }});
-        }};
+            document.getElementById("viewer-container").scrollIntoView({ behavior: "smooth", block: "center" });
+        };
 
-        window.addEventListener("resize", function () {{ if (stage && stage.viewer) stage.viewer.requestResize(); }});
-        document.getElementById("viewer-container").addEventListener("click", function () {{ if (stage && stage.viewer) stage.viewer.requestResize(); }});
-        window.addEventListener("load", function () {{
+        window.addEventListener("resize", function () { if (stage && stage.viewer) stage.viewer.requestResize(); });
+        document.getElementById("viewer-container").addEventListener("click", function () { if (stage && stage.viewer) stage.viewer.requestResize(); });
+        window.addEventListener("load", function () {
             var sel = document.getElementById("viewer-select");
-            hits.forEach(function (h) {{
+            hits.forEach(function (h) {
                 var opt = document.createElement("option");
                 opt.value = h.name;
                 opt.textContent = h.name + " (" + (h.affinity != null ? h.affinity.toFixed(2) : "?") + " kcal/mol)";
                 sel.appendChild(opt);
-            }});
-            if (hits.length) {{ sel.value = hits[0].name; vsShowHit(); }}
-        }});
-    }})();
+            });
+            if (hits.length) { sel.value = hits[0].name; vsShowHit(); }
+        });
+    })();
     </script>
 """
-    return section
 
-
-def generate_html_report(results_csv: str, poses_dir: str, output_file: str,
-                          receptor_pdbqt: Optional[str] = None,
-                          meta: Optional[Dict] = None,
-                          grid_file: Optional[str] = None,
-                          scorer_agreement: Optional[Dict] = None) -> None:
-    """Generate a self-contained, professional HTML screening report.
-
-    Includes a table of contents, run metadata, summary stat cards, an
-    interactive NGL 3D viewer (with docking-box overlay when ``grid_file`` is
-    supplied), an affinity histogram, a molecular-weight vs affinity scatter
-    plot, a sortable/filterable results table, pose clustering and an
-    interpretation guide. The render is fully offline (NGL + PDB data inlined).
-    """
-    logger.info("[*] Generating HTML report...")
-
-    ligands = []
-    try:
-        with open(results_csv, 'r') as f:
-            ligands = list(csv.DictReader(f))
-    except Exception as e:
-        logger.warning(f"Could not parse results CSV: {e}")
-        return
-    if not ligands:
-        logger.warning("No results to report")
-        return
-
-    valid_affinities = []
-    for lig in ligands:
-        raw = lig.get('Binding_Affinity', '').strip()
-        if not raw or raw.upper() == 'FAILED':
-            continue
-        try:
-            value = float(raw)
-        except ValueError:
-            continue
-        if value < 0:
-            valid_affinities.append(value)
-
-    failed_count = len(ligands) - len(valid_affinities)
-    avg_affinity = statistics.mean(valid_affinities) if valid_affinities else 0.0
-    best_affinity = min(valid_affinities) if valid_affinities else 0.0
-    worst_affinity = max(valid_affinities) if valid_affinities else 0.0
-    strong_binders = sum(1 for a in valid_affinities if a < -6.0)
-    success_rate = (len(valid_affinities) / len(ligands) * 100) if ligands else 0.0
-
-    # Ranked ligands (negative affinity = valid dock)
-    ranked_ligands = []
-    for lig in ligands:
-        try:
-            av = float(lig.get('Binding_Affinity', '').strip())
-        except ValueError:
-            continue
-        if av < 0:
-            ranked_ligands.append((lig, av))
-    ranked_ligands.sort(key=lambda item: item[1])
-
-    # Docking grid box for the viewer
-    grid_box = None
-    if grid_file and os.path.exists(grid_file):
-        try:
-            gc = runner._parse_grid_config(grid_file)
-            if gc and gc.get('center') and gc.get('size'):
-                grid_box = {"center": list(gc['center']), "size": list(gc['size'])}
-        except Exception as e:
-            logger.debug(f"Could not parse grid config for viewer: {e}")
-
-    # Scatter data (MW vs affinity)
-    scatter_data = []
-    for lig in ligands:
-        try:
-            mw = float(lig.get('MW', '').strip())
-            av = float(lig.get('Binding_Affinity', '').strip())
-        except ValueError:
-            continue
-        if av < 0 and mw > 0:
-            scatter_data.append({"name": lig.get('Ligand', '?'),
-                                 "mw": mw, "aff": av})
-
-    clusters = cluster_poses(poses_dir) if os.path.isdir(poses_dir) else {}
-
-    css = _REPORT_CSS(bool(ranked_ligands))
-    generated = datetime.now().strftime('%Y-%m-%d %H:%M:%S')
-    version = getattr(runner, "__version__", "2.0")
-
-    meta_items = ""
-    if meta:
-        for k, v in meta.items():
-            meta_items += (f'<div class="meta-item"><span class="meta-label">'
-                           f'{html.escape(str(k))}</span>'
-                           f'<span class="meta-value">{html.escape(str(v))}</span></div>')
-
-    # Top hits rows
-    top_rows = ""
-    top_names = set()
-    for i, (lig, affinity) in enumerate(ranked_ligands[:10], 1):
-        top_names.add(str(lig.get('Ligand', 'Unknown')))
-        conf_class, conf_text = _confidence(affinity)
-        top_rows += f"""
-            <tr class="top-row">
-                <td>{i}</td>
-                <td><strong>{html.escape(str(lig.get('Ligand', 'Unknown')))}</strong></td>
-                <td class="{conf_class}"><strong>{affinity:.2f}</strong></td>
-                <td>{html.escape(str(lig.get('Binding_Modes', '0')))}</td>
-                <td class="{conf_class}">{conf_text}</td>
-            </tr>"""
-
-    # All results rows
-    all_rows = ""
-    for lig in ligands:
-        raw = lig.get('Binding_Affinity', '').strip()
-        try:
-            av = float(raw)
-        except ValueError:
-            av = float('nan')
-        if av == av and av < 0:
-            conf_class, conf_text = _confidence(av)
-        else:
-            conf_class, conf_text = "bad", "❌ N/A"
-        cls = "top-row" if str(lig.get('Ligand', '')) in top_names else ""
-        all_rows += f"""
-            <tr class="{cls}">
-                <td>{html.escape(str(lig.get('Ligand', 'Unknown')))}</td>
-                <td class="{conf_class}">{html.escape(raw)}</td>
-                <td>{html.escape(str(lig.get('Binding_Modes', '-')))}</td>
-                <td>{html.escape(str(lig.get('SimScore', '-')))}</td>
-                <td>{html.escape(str(lig.get('MW', '-')))}</td>
-                <td>{html.escape(str(lig.get('LogP', '-')))}</td>
-                <td>{html.escape(str(lig.get('Status', '-')))}</td>
-            </tr>"""
-
-    # Global, citable scorer-concordance metric (Spearman rho) -- shown as the
-    # defensible agreement statistic. The per-ligand "Agreement (heuristic)"
-    # column in consensus_ranking.csv is only a quick UI indicator.
-    agreement_section = ""
-    if scorer_agreement and scorer_agreement.get("rho") is not None:
-        _rho = float(scorer_agreement["rho"])
-        _n = int(scorer_agreement.get("n", 0))
-        _abs = abs(_rho)
-        if _abs >= 0.7:
-            _strength = "strong"
-        elif _abs >= 0.4:
-            _strength = "moderate"
-        elif _abs >= 0.2:
-            _strength = "weak"
-        else:
-            _strength = "negligible"
-        _direction = ("concordant" if _rho > 0 else
-                      "discordant" if _rho < 0 else "uncorrelated")
-        agreement_section = f"""
+_AGREEMENT = """
             <div class="section" id="agreement">
-                <h2>🤝 Scorer Agreement (Vina vs SMINA)</h2>
+                <h2>🤝 Scorer Agreement ({title})</h2>
                 <p class="muted"><em>Global, citable measure of scorer concordance
                 across the screen (Spearman rank correlation).</em></p>
                 <div class="stat-grid">
-                    {_stat_card(f"{_rho:.3f}", "Spearman &rho;")}
-                    {_stat_card(_n, "Paired ligands (n)")}
+                    {rho_card}
+                    {n_card}
                 </div>
-                <p>The two scoring functions are <strong>{_strength}
-                {_direction}</strong> (|&rho;| = {_abs:.3f}). This &rho; is the
-                statistically grounded agreement metric and may be reported as
-                such.</p>
+                <p>{lead} <strong>{strength}
+                {direction}</strong> (|&rho;| = {magnitude:.3f}). {closing}</p>
                 <p class="muted"><small>Note: the per-ligand
                 <code>Agreement (heuristic)</code> column in
                 <code>consensus_ranking.csv</code> is only a quick UI indicator
@@ -854,7 +840,7 @@ def generate_html_report(results_csv: str, poses_dir: str, output_file: str,
             </div>
 """
 
-    html_content = f"""<!DOCTYPE html>
+_PAGE = """<!DOCTYPE html>
 <html lang="en" data-theme="light">
 <head>
     <meta charset="UTF-8">
@@ -887,15 +873,10 @@ def generate_html_report(results_csv: str, poses_dir: str, output_file: str,
 
             <div class="section" id="summary">
                 <h2>📊 Run Metadata</h2>
-                <div class="meta-grid">{meta_items or '<p class="muted">No run metadata supplied.</p>'}</div>
+                <div class="meta-grid">{meta_items}</div>
                 <h2 style="margin-top:18px;">Key Statistics</h2>
                 <div class="stat-grid">
-                    {_stat_card(len(ligands), "Ligands Screened")}
-                    {_stat_card(f"{best_affinity:.2f}", "Best Binder (kcal/mol)")}
-                    {_stat_card(f"{avg_affinity:.2f}", "Average Affinity")}
-                    {_stat_card(f"{strong_binders}/{len(valid_affinities)}", "Strong Binders (&lt; -6.0)")}
-                    {_stat_card(f"{success_rate:.1f}%", "Success Rate")}
-                    {_stat_card(failed_count, "Failed / Invalid")}
+                    {stat_cards}
                 </div>
             </div>
 
@@ -909,18 +890,18 @@ def generate_html_report(results_csv: str, poses_dir: str, output_file: str,
                 </table>
             </div>
 
-            {_build_viewer_section(ranked_ligands, poses_dir, receptor_pdbqt, output_file, grid_box=grid_box)}
+            {viewer}
 
             <div class="section" id="dist">
                 <h2>📈 Affinity Distribution</h2>
                 <p class="muted"><em>Histogram of binding affinities across all docked ligands (kcal/mol).</em></p>
-                {_svg_histogram(valid_affinities)}
+                {histogram}
             </div>
 
             <div class="section" id="scatter">
                 <h2>🔬 Molecular Weight vs Affinity</h2>
                 <p class="muted"><em>Each point is a ligand; click a point to load it in the 3D viewer.</em></p>
-                {_scatter_chart(scatter_data)}
+                {scatter}
             </div>
 
             <div class="section" id="all">
@@ -942,25 +923,8 @@ def generate_html_report(results_csv: str, poses_dir: str, output_file: str,
 
             <div class="section" id="clusters">
                 <h2>🔬 Pose Clustering Analysis</h2>
-                <p class="muted"><em>Grouping of similar poses by RMSD (threshold: 2.0 Å).</em></p>
-"""
-
-    if clusters:
-        for ligand, ligand_clusters in clusters.items():
-            html_content += f"<h3>{html.escape(str(ligand))}</h3>\n<ul>\n"
-            for cluster in ligand_clusters:
-                poses = cluster['poses']
-                html_content += f"  <li>Cluster {cluster['id']}: {len(poses)} poses"
-                if poses:
-                    affs = [p['affinity'] for p in poses if p['affinity']]
-                    if affs:
-                        html_content += f" (Affinity: {min(affs):.2f} to {max(affs):.2f})"
-                html_content += "</li>\n"
-            html_content += "</ul>\n"
-    else:
-        html_content += "<p class='muted'><em>No docked structures available for clustering.</em></p>\n"
-
-    html_content += f"""
+                <p class="muted"><em>Grouping of similar poses by RMSD (threshold: {rmsd_threshold} Å).</em></p>
+{clusters}
             </div>
 
             <div class="section" id="guide">
@@ -980,16 +944,9 @@ def generate_html_report(results_csv: str, poses_dir: str, output_file: str,
             </div>
         </main>
     </div>
-    <script>{_THEME_JS}</script>
-    <script>{_TABLE_JS}</script>
-    <script>{_CHART_JS}</script>
+    <script>{theme_js}</script>
+    <script>{table_js}</script>
+    <script>{chart_js}</script>
 </body>
 </html>
 """
-
-    try:
-        with open(output_file, 'w') as f:
-            f.write(html_content)
-        logger.info(f"[✔] HTML report generated: {output_file}")
-    except Exception as e:
-        logger.warning(f"Could not write HTML report: {e}")
