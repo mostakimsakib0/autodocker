@@ -22,3 +22,10 @@
   `default` the consensus is still the mean of the two raw scores, so existing results stay comparable.
 - Both options require `--consensus`; they are rejected with `--smina-only`, and `score` is rejected with
   flexible docking.
+
+### Fixed
+- **`--cluster-poses`, `--rmsd-threshold` and the report's "Pose Clustering" section did nothing.** Clustering only
+  read per-pose files named `<name>_pose_*.pdbqt`, which the pipeline never writes, so `pose_clusters.json` was
+  always `{}` and the report section was empty. It now clusters the models of each ligand's multi-model
+  `<name>_out.pdbqt` (affinity from `REMARK VINA RESULT`, flexible-residue blocks excluded). Per-pose files, if you
+  supply them, still take precedence. `pose_clusters.json` and the report section are therefore no longer empty.

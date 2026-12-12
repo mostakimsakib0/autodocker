@@ -188,7 +188,9 @@ def test_viewer_blob_cannot_open_a_script_context(render):
     name = "a<!--<ScRiPt>b"
     rows = [_row(name, "-7.0")]
     before, after = render(rows, {f"{name}_out.pdbqt": (0, 0, 0)})
-    assert_only_sections_differ(before, after, allowed={"summary", "viewer-log"})
+    # "clusters" differs because a Vina output file is now clustered (approved change).
+    assert_only_sections_differ(before, after, allowed={"summary", "viewer-log", "clusters"})
+    assert "a&lt;!--&lt;ScRiPt&gt;b" in dict(sections(after))["clusters"]
 
     def blob_line(page):
         return next(l for l in page.splitlines() if l.lstrip().startswith("var data = "))

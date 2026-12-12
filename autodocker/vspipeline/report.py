@@ -38,6 +38,7 @@ _PDBQT_KEEP_PREFIXES = ("ATOM", "HETATM", "MODEL", "ENDMDL", "REMARK",
                         "CONECT", "HEADER", "TITLE", "COMPND", "TER",
                         "MASTER", "END")
 _AFFINITY_IN_NAME = re.compile(r"_aff_(-?\d+(?:\.\d+)?)")
+_VINA_RESULT = re.compile(r"REMARK VINA RESULT:\s+(-?\d+(?:\.\d+)?)")
 
 
 def calculate_rmsd(pose1: List[Tuple[float, float, float]],
@@ -99,6 +100,36 @@ def _greedy_clusters(poses, threshold):
     return clusters
 
 
+def _poses_from_vina_output(path):
+    """One pose per MODEL of a Vina output file; flexible-residue blocks are not part of the ligand."""
+    poses, coords, affinity, in_flex = [], [], None, False
+    with open(path) as f:
+        for line in f:
+            if line.startswith('MODEL'):
+                coords, affinity, in_flex = [], None, False
+            elif line.startswith('BEGIN_RES'):
+                in_flex = True
+            elif line.startswith('END_RES'):
+                in_flex = False
+            elif line.startswith(('ATOM', 'HETATM')) and not in_flex:
+                try:
+                    coords.append((float(line[30:38]), float(line[38:46]), float(line[46:54])))
+                except ValueError:
+                    pass
+            elif line.startswith('REMARK VINA RESULT'):
+                match = _VINA_RESULT.match(line)
+                affinity = float(match.group(1)) if match else None
+            elif line.startswith('ENDMDL'):
+                if coords:
+                    poses.append({'file': f"{os.path.basename(path)}#{len(poses) + 1}",
+                                  'coords': coords, 'affinity': affinity})
+                coords, affinity = [], None
+    if coords:                                    # single-pose file without MODEL/ENDMDL
+        poses.append({'file': f"{os.path.basename(path)}#1", 'coords': coords,
+                      'affinity': affinity})
+    return poses
+
+
 def cluster_poses(poses_dir: str, rmsd_threshold: float = 2.0) -> Dict[str, List[Dict]]:
     key = (poses_dir, rmsd_threshold)
     if key in _cluster_cache:
@@ -106,10 +137,12 @@ def cluster_poses(poses_dir: str, rmsd_threshold: float = 2.0) -> Dict[str, List
     if not os.path.isdir(poses_dir):
         return defaultdict(list)
 
-    files_by_ligand = defaultdict(list)
+    files_by_ligand, vina_outputs = defaultdict(list), {}
     for name in os.listdir(poses_dir):
         if '_pose_' in name and name.endswith('.pdbqt'):
             files_by_ligand[name.split('_pose_')[0]].append(name)
+        elif name.endswith('_out.pdbqt'):
+            vina_outputs[name[:-len('_out.pdbqt')]] = name
 
     # Files are tiny and float parsing is GIL-bound, so a thread or process
     # pool would cost more than the sequential read it replaces.
@@ -122,6 +155,14 @@ def cluster_poses(poses_dir: str, rmsd_threshold: float = 2.0) -> Dict[str, List
             if coords:
                 poses.append({'file': name, 'coords': coords,
                               'affinity': float(match.group(1)) if match else None})
+        if poses:
+            clusters[ligand] = _greedy_clusters(poses, rmsd_threshold)
+    # The pipeline writes one multi-model <name>_out.pdbqt per ligand and no per-pose
+    # files, so that is what gets clustered unless per-pose files were supplied.
+    for ligand, name in vina_outputs.items():
+        if ligand in files_by_ligand:
+            continue
+        poses = _poses_from_vina_output(os.path.join(poses_dir, name))
         if poses:
             clusters[ligand] = _greedy_clusters(poses, rmsd_threshold)
     _cluster_cache[key] = clusters
