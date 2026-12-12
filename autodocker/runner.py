@@ -695,7 +695,8 @@ def main():
                 receptor_pdbqt=protein_prep.receptor_pdbqt,
                 meta=report_meta,
                 grid_file=protein_prep.grid_conf,
-                scorer_agreement=scorer_agreement)
+                scorer_agreement=scorer_agreement,
+                rmsd_threshold=args.rmsd_threshold)
 
         logger.info("=" * 70)
         logger.info(f"PIPELINE COMPLETED SUCCESSFULLY (v{__version__})")
